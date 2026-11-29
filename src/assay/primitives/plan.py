@@ -40,6 +40,7 @@ and emits a TierDAG from the Spec's intent, constraints, and done criteria.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import hashlib
 import json
@@ -50,7 +51,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 from ..types.artifacts import LifecycleEvent
 from ..types.backend_execution import ExecutionCompleteness
@@ -1239,92 +1240,202 @@ def _requirement_display_wrapper_replacement(
     return matches[0]
 
 
-def _omits_only_backtick_pairs(canonical: str, reference: str) -> bool:
-    """Recognize deletion of complete single-backtick pairs, not new wording.
+class RequirementRefRepair(NamedTuple):
+    """The one root span a markup-only requirement reference was copied from.
 
-    This is a repair-hint predicate, never an acceptance predicate. Escaped,
-    repeated, empty, or unbalanced delimiters are deliberately unsupported.
-    A retained pair must remain intact; each omitted pair must keep its entire
-    payload and every intervening non-backtick character unchanged.
+    ``start`` and ``end`` are end-exclusive offsets into the
+    whitespace-normalized root source named by ``source_id``.
     """
-    ticks = [index for index, char in enumerate(canonical) if char == "`"]
-    if not ticks or len(ticks) % 2:
-        return False
-    if any(index and canonical[index - 1] in "\\`" for index in ticks):
-        return False
 
-    source_cursor = 0
-    ref_cursor = 0
-    omitted = False
-    for opening, closing in zip(ticks[::2], ticks[1::2]):
-        literal = canonical[source_cursor:opening]
-        if not reference.startswith(literal, ref_cursor):
+    source_id: str
+    span: str
+    start: int
+    end: int
+
+
+def _code_span_markup(
+    text: str,
+) -> tuple[tuple[tuple[int, int], ...], frozenset[int], int]:
+    """Return single-backtick code spans, their deletable markup and a limit.
+
+    Spans are ``(opening, end)`` with ``end`` one past the closing backtick.
+    Deletable positions are every backtick and every double quote inside a
+    span; the repair predicate does not read them, it deletes whole pairs
+    only (``_is_markup_only_deletion``). ``limit`` is the first backtick this
+    parser does not interpret (one after a backslash, one next to another
+    backtick as in fences and multi-backtick spans, or one left unpaired), or
+    ``len(text)``; spans and deletable positions cover only the text before
+    it.
+    """
+    ticks = [index for index, char in enumerate(text) if char == "`"]
+    limit = len(text)
+    for index in ticks:
+        before = text[index - 1] if index else ""
+        if before in ("\\", "`") or text[index + 1:index + 2] == "`":
+            limit = index
+            break
+    ticks = [index for index in ticks if index < limit]
+    if len(ticks) % 2:
+        limit = ticks.pop()
+    spans = tuple(
+        (opening, closing + 1)
+        for opening, closing in zip(ticks[::2], ticks[1::2])
+    )
+    deletable = set(ticks)
+    for opening, end in spans:
+        deletable.update(
+            index for index in range(opening + 1, end - 1) if text[index] == '"'
+        )
+    return spans, frozenset(deletable), limit
+
+
+# Alignment steps one markup-only repair may spend before it gives up and
+# returns None.
+_MARKUP_REPAIR_STEP_LIMIT = 1_000_000
+
+
+def _is_markup_only_deletion(
+    reference: str,
+    text: str,
+    start: int,
+    end: int,
+    spans: tuple[tuple[int, int], ...],
+    budget: list[int],
+) -> bool | None:
+    """Whether ``reference`` is ``text[start:end]`` minus whole markup pairs.
+
+    Every alignment is tried: each backtick pair and each double-quote pair
+    of a code span inside the range is kept or deleted as a whole. The work
+    is charged to ``budget``; None means it ran out before an answer.
+    """
+    budget[0] -= end - start
+    if budget[0] < 0:
+        return None
+    first = max(bisect.bisect_left(spans, (start,)) - 1, 0)
+    last = bisect.bisect_left(spans, (end,))
+    roles: dict[int, str] = {}
+    for opening, span_end in spans[first:last]:
+        if span_end <= start:
+            continue
+        if opening < start or span_end > end:
             return False
-        ref_cursor += len(literal)
-        if reference.startswith("`", ref_cursor):
-            expected = canonical[opening:closing + 1]
-        else:
-            expected = canonical[opening + 1:closing]
-            omitted = True
-        if not reference.startswith(expected, ref_cursor):
+        roles[opening], roles[span_end - 1] = "tick", "tick_end"
+        quotes = [
+            index for index in range(opening + 1, span_end - 1)
+            if text[index] == '"'
+        ]
+        if len(quotes) % 2 == 0:
+            for quote, quote_end in zip(quotes[::2], quotes[1::2]):
+                roles[quote], roles[quote_end] = "quote", "quote_end"
+    # A state is (reference characters matched, open backtick deleted, open
+    # code-span quote deleted); pairs never cross, so two flags suffice.
+    states = {(0, False, False)}
+    for index in range(start, end):
+        budget[0] -= len(states)
+        if budget[0] < 0:
+            return None
+        char, role = text[index], roles.get(index)
+        following: set[tuple[int, bool, bool]] = set()
+        for matched, tick_gone, quote_gone in states:
+            fits = matched < len(reference) and reference[matched] == char
+            if role == "tick":
+                following.add((matched, True, quote_gone))
+                if fits:
+                    following.add((matched + 1, False, quote_gone))
+            elif role == "quote":
+                following.add((matched, tick_gone, True))
+                if fits:
+                    following.add((matched + 1, tick_gone, False))
+            elif role == "tick_end" and tick_gone:
+                following.add((matched, False, quote_gone))
+            elif role == "quote_end" and quote_gone:
+                following.add((matched, tick_gone, False))
+            elif fits:
+                following.add((matched + 1, tick_gone, quote_gone))
+        if not following:
             return False
-        ref_cursor += len(expected)
-        source_cursor = closing + 1
-    return omitted and reference[ref_cursor:] == canonical[source_cursor:]
+        states = following
+    return any(matched == len(reference) for matched, _, _ in states)
 
 
-def _requirement_backtick_replacement(
+def markup_only_requirement_repair(
     requirement_ref: str,
     *,
     root_spec: "Spec",
-) -> tuple[str, str, int, int] | None:
-    """Offer one exact root span for omitted paired backticks, if unambiguous.
+) -> RequirementRefRepair | None:
+    """Find the unique root span a reference copied with only markup lost.
 
-    Backtick-free projections locate possible spans only. Multiple matches
-    anywhere in any authoritative source suppress the hint, even when their
-    canonical bytes coincide. The selected source bytes must then satisfy
-    the narrower complete-pair deletion check. Offsets refer to the existing
-    whitespace-normalized root catalog, not raw YAML or a generated plan.
+    This is a pure predicate; it changes nothing and does not make a
+    reference valid. It answers only for a reference that fails the exact
+    source check. Placements are located with backticks and double quotes
+    deleted from the reference and from each root source (intent,
+    constraints, done criteria). A placement matches when, widened only over
+    adjacent delimiters, it covers whole single-backtick code spans and the
+    reference is the span with whole backtick pairs and whole double-quote
+    pairs inside code spans deleted and nothing else changed, so double
+    quotes outside code spans must be copied. Every alignment of the pairs
+    is tried, so every such span counts, and exactly one match across all
+    sources is required. A placement that reaches backtick markup the parser
+    does not interpret (a fence, a multi-backtick span, an escaped or
+    unpaired backtick, and all text after it) counts as a match and fails
+    closed, as does any backslash in the reference or the span. The work is
+    bounded: a call that needs more than a fixed number of alignment steps
+    (one million) returns None.
     """
     reference = _normalized_requirement_excerpt(requirement_ref)
-    needle = reference.replace("`", "")
+    if not reference or "\\" in reference:
+        return None
+    sources = _root_requirement_sources(root_spec)
+    if any(reference in source_text for _, source_text in sources):
+        return None
+    needle = reference.replace("`", "").replace('"', "")
     if not needle.strip():
         return None
-    match: tuple[str, str, int, int] | None = None
-    for source_id, source_text in _root_requirement_sources(root_spec):
-        projection = source_text.replace("`", "")
-        start = projection.find(needle)
-        if start < 0:
-            continue
-        if match is not None or projection.find(needle, start + 1) >= 0:
-            return None
-        offsets = [i for i, char in enumerate(source_text) if char != "`"]
-        source_start = offsets[start]
-        source_end = offsets[start + len(needle) - 1] + 1
-        # Include delimiters when the quote starts/ends with a code span.
-        while source_start and source_text[source_start - 1] == "`":
-            source_start -= 1
-        while source_end < len(source_text) and source_text[source_end] == "`":
-            source_end += 1
-        if source_start and source_text[source_start - 1] == "\\":
-            return None
-        # Do not pair a closing delimiter with the next span's opening one.
-        # Unsupported markup in the prefix also suppresses this optional hint;
-        # interpreting escaped or multi-backtick spans needs a richer parser.
-        prefix_ticks = [
-            i for i, char in enumerate(source_text[:source_start]) if char == "`"
-        ]
-        if len(prefix_ticks) % 2 or any(
-            i and source_text[i - 1] in "\\`" for i in prefix_ticks
-        ):
-            return None
-        match = (
-            source_id, source_text[source_start:source_end],
-            source_start, source_end,
-        )
-    if match is None or not _omits_only_backtick_pairs(match[1], reference):
+
+    # Every placement of the markup-free reference is a possible match; one
+    # that reaches uninterpreted markup counts toward uniqueness and then
+    # fails closed.
+    texts = dict(sources)
+    matches: set[tuple[str, int, int]] = set()
+    budget = [_MARKUP_REPAIR_STEP_LIMIT]
+    for source_id, source_text in sources:
+        kept = [i for i, char in enumerate(source_text) if char not in '`"']
+        projection = "".join(source_text[i] for i in kept)
+        spans, _, limit = _code_span_markup(source_text)
+        found = projection.find(needle)
+        while found >= 0:
+            first = kept[found]
+            last = kept[found + len(needle) - 1] + 1
+            low = first
+            while low and source_text[low - 1] in '`"':
+                low -= 1
+            high = last
+            while high < len(source_text) and source_text[high] in '`"':
+                high += 1
+            if high > limit:
+                matches.add((source_id, -1, first))
+            else:
+                for start in range(low, first + 1):
+                    for end in range(last, high + 1):
+                        valid = _is_markup_only_deletion(
+                            reference, source_text, start, end, spans, budget,
+                        )
+                        if valid is None:
+                            return None
+                        if valid:
+                            matches.add((source_id, start, end))
+            if len(matches) > 1:
+                return None
+            found = projection.find(needle, found + 1)
+    if len(matches) != 1:
         return None
-    return match
+    source_id, start, end = matches.pop()
+    if start < 0:
+        return None
+    span = texts[source_id][start:end]
+    if "\\" in span:
+        return None
+    return RequirementRefRepair(source_id, span, start, end)
 
 
 def _requirement_ref_source_findings(
@@ -1397,7 +1508,7 @@ def _requirement_ref_source_findings(
                     root_spec=root_spec,
                 )
                 backtick_replacement = (
-                    _requirement_backtick_replacement(
+                    markup_only_requirement_repair(
                         requirement_ref, root_spec=root_spec,
                     )
                     if wrapper_replacement is None else None
@@ -1447,13 +1558,15 @@ def _requirement_ref_source_findings(
                     )
                     evidence_excerpt = (
                         f"{requirement_ref!r} omits complete single-backtick "
-                        "pairs from one unique root span; it remains invalid; "
+                        "pairs or double-quote pairs inside code spans from "
+                        "one unique root span; it remains invalid; "
                         f"canonical_replacement={replacement}"
                     )
                     suggested_action = (
                         "replace only this requirement_refs value with the "
-                        "exact_citable_text below, preserving every backtick "
-                        "and other character. Do not copy source_id or span "
+                        "exact_citable_text below, preserving every backtick, "
+                        "double quote and other character. Do not copy "
+                        "source_id or span "
                         "metadata; do not change intent, scope, or root "
                         f"requirements. Normal validation still applies: {replacement}"
                     )
@@ -2551,12 +2664,28 @@ def plan(
             )
             return None
 
-        logger.warning(
-            "planner round %d repeated %d deterministic candidate "
-            "contract failure(s); terminating before review",
-            round_index,
-            len(findings),
-        )
+        if fixed_candidate:
+            logger.warning(
+                "fixed candidate failed %d deterministic candidate check(s) "
+                "at %s; terminating before review",
+                len(findings),
+                source,
+            )
+        elif max_candidate_validation_repairs == 0:
+            logger.warning(
+                "planner round %d failed %d deterministic candidate check(s) "
+                "at %s with no correction allowed; terminating before review",
+                round_index,
+                len(findings),
+                source,
+            )
+        else:
+            logger.warning(
+                "planner round %d repeated %d deterministic candidate "
+                "contract failure(s); terminating before review",
+                round_index,
+                len(findings),
+            )
         return finish(
             _stamp_inflation_if_any(new_spec, inflation, corpus),
             candidate_dag=last_bounded_dag or candidate_dag,
@@ -3041,12 +3170,6 @@ def plan(
         # and feed conflicts back rather than trusting prose.
         conflicts = dag.parallel_conflicts()
         if conflicts:
-            logger.warning(
-                "planner round %d produced %d parallel-tier file conflict(s); "
-                "feeding back for re-plan",
-                r,
-                len(conflicts),
-            )
             conflict_findings = tuple(
                 Finding(
                     id=f"parallel_conflict_{tier_id}_{a}_{b}",
@@ -3085,6 +3208,12 @@ def plan(
                 if contract_outcome is not None:
                     return contract_outcome
                 continue
+            logger.warning(
+                "planner round %d produced %d parallel-tier file conflict(s); "
+                "feeding back for re-plan",
+                r,
+                len(conflicts),
+            )
             last_critic = last_critic + conflict_findings
             pending_critic_feedback = [
                 *active_critic_feedback,
@@ -3111,12 +3240,6 @@ def plan(
             round_index=r,
         )
         if empty_scope_findings:
-            logger.warning(
-                "planner round %d produced %d pathological empty-scope "
-                "slice/tier finding(s); feeding back for re-plan",
-                r,
-                len(empty_scope_findings),
-            )
             if candidate_validator is not None or fixed_candidate:
                 contract_outcome = handle_candidate_contract_findings(
                     dag,
@@ -3129,6 +3252,12 @@ def plan(
                 if contract_outcome is not None:
                     return contract_outcome
                 continue
+            logger.warning(
+                "planner round %d produced %d pathological empty-scope "
+                "slice/tier finding(s); feeding back for re-plan",
+                r,
+                len(empty_scope_findings),
+            )
             last_critic = last_critic + empty_scope_findings
             pending_critic_feedback = [
                 *active_critic_feedback,
@@ -3153,12 +3282,6 @@ def plan(
             round_index=r,
         )
         if requirement_ref_findings:
-            logger.warning(
-                "planner round %d produced %d invalid requirement reference "
-                "finding(s); feeding back for re-plan",
-                r,
-                len(requirement_ref_findings),
-            )
             if candidate_validator is not None or fixed_candidate:
                 contract_outcome = handle_candidate_contract_findings(
                     dag,
@@ -3171,6 +3294,12 @@ def plan(
                 if contract_outcome is not None:
                     return contract_outcome
                 continue
+            logger.warning(
+                "planner round %d produced %d invalid requirement reference "
+                "finding(s); feeding back for re-plan",
+                r,
+                len(requirement_ref_findings),
+            )
             last_critic = last_critic + requirement_ref_findings
             pending_critic_feedback = [
                 *active_critic_feedback,
@@ -3794,4 +3923,4 @@ def plan(
     )
 
 
-__all__ = ["plan"]
+__all__ = ["RequirementRefRepair", "markup_only_requirement_repair", "plan"]

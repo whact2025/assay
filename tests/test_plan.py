@@ -12,9 +12,12 @@ from __future__ import annotations
 import dataclasses
 import copy
 import hashlib
+import itertools
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -70,6 +73,7 @@ from assay.primitives.plan import (
     _tier_dag_response_schema,
     _update_persistence,
     _validated_project_root,
+    markup_only_requirement_repair,
     plan,
 )
 from assay.primitives.review import review as assay_review
@@ -2729,6 +2733,490 @@ def test_captured_kimi_quotes_repair_once_before_critic_and_judge(tmp_path):
     assert outcome.spec.done_criteria == spec.done_criteria
 
 
+# Markup-only reference repair: a reference copied word for word whose only
+# loss is whole backtick pairs and whole double-quote pairs inside code spans.
+_MARKUP_RECORDS = 'The store keeps a `"records"` key at the top level.'
+_MARKUP_OPEN = "`pkg.store.open_store(path)` returns a handle to the store file."
+_MARKUP_BROKEN = (
+    'A broken store prints `"store is damaged"` to stderr and starts over.'
+)
+_MARKUP_COUNTS = (
+    'The `pkg.store.Store` class reports `"hits"` and `"misses"` counts.'
+)
+_MARKUP_PROSE = 'The writer keeps a "plain" note in prose.'
+_MARKUP_INTENT = " ".join((
+    _MARKUP_RECORDS,
+    _MARKUP_OPEN,
+    _MARKUP_BROKEN,
+    _MARKUP_COUNTS,
+    _MARKUP_PROSE,
+    "Each row has the `id` field.",
+    "Every index sorts by the `id` field too.",
+    "Patterns like `a\\d+` are skipped.",
+))
+
+
+@pytest.mark.parametrize(
+    ("requirement_ref", "expected_span"),
+    [
+        pytest.param(
+            "pkg.store.open_store(path) returns a handle to the store file.",
+            _MARKUP_OPEN, id="dropped_backtick_pair",
+        ),
+        pytest.param(
+            "The store keeps a `records` key at the top level.",
+            _MARKUP_RECORDS, id="dropped_quote_pair_in_code_span",
+        ),
+        pytest.param(
+            "The store keeps a records key at the top level.",
+            _MARKUP_RECORDS, id="dropped_backticks_and_quotes",
+        ),
+        pytest.param(
+            'The store keeps a "records" key at the top level.',
+            _MARKUP_RECORDS, id="dropped_backticks_kept_quotes",
+        ),
+        pytest.param(
+            "The pkg.store.Store class reports hits and misses counts.",
+            _MARKUP_COUNTS, id="several_code_spans",
+        ),
+        pytest.param(
+            "prints store is damaged to stderr",
+            'prints `"store is damaged"` to stderr', id="inner_excerpt",
+        ),
+        pytest.param(
+            "A broken store prints store is damaged",
+            'A broken store prints `"store is damaged"`', id="ends_in_code_span",
+        ),
+        pytest.param(
+            "pkg.store.open_store(path) returns a handle",
+            "`pkg.store.open_store(path)` returns a handle",
+            id="starts_in_code_span",
+        ),
+    ],
+)
+def test_markup_only_repair_maps_to_one_verbatim_source_span(
+    requirement_ref: str, expected_span: str,
+):
+    spec = _make_spec(_MARKUP_INTENT)
+    repair = markup_only_requirement_repair(requirement_ref, root_spec=spec)
+
+    assert repair is not None
+    assert repair.source_id == "intent"
+    assert repair.span == expected_span
+    source = dict(_root_requirement_sources(spec))["intent"]
+    assert source[repair.start:repair.end] == expected_span
+    assert source.count(expected_span) == 1
+
+
+@pytest.mark.parametrize(
+    "requirement_ref",
+    [
+        pytest.param(_MARKUP_RECORDS, id="already_exact"),
+        pytest.param("the id field", id="ambiguous_short_words"),
+        pytest.param("id field", id="ambiguous_short_word_pair"),
+        pytest.param(
+            "The store keeps a records key at the very top level.",
+            id="added_word",
+        ),
+        pytest.param(
+            'The store keeps a `"records"` key at the `top` level.',
+            id="added_backticks",
+        ),
+        pytest.param(
+            'The store keeps a ""records"" key at the top level.',
+            id="added_quotes",
+        ),
+        pytest.param(
+            "the store keeps a records key at the top level.",
+            id="case_change",
+        ),
+        pytest.param(
+            "The writer keeps a plain note in prose.",
+            id="dropped_quotes_in_prose",
+        ),
+        pytest.param(
+            'The store keeps a `\\"records\\"` key at the top level.',
+            id="backslash_escaped_quotes",
+        ),
+        pytest.param("Patterns like a\\d+ are skipped.", id="backslash_in_span"),
+        pytest.param(
+            'A broken store prints "store is damaged to stderr and starts over.',
+            id="half_quote_pair",
+        ),
+        pytest.param(
+            "`pkg.store.open_store(path) returns a handle to the store file.",
+            id="half_backtick_pair",
+        ),
+        pytest.param(
+            "store.open_store(path) returns a handle", id="cuts_a_code_span",
+        ),
+        pytest.param('`""`', id="markup_only"),
+        pytest.param("   ", id="blank"),
+    ],
+)
+def test_markup_only_repair_rejects_everything_but_whole_markup_loss(
+    requirement_ref: str,
+):
+    spec = _make_spec(_MARKUP_INTENT)
+    assert markup_only_requirement_repair(requirement_ref, root_spec=spec) is None
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        'Keep \\`raw\\` text and `"key"` here.',
+        'Keep ``raw`` text and `"key"` here.',
+        'Keep `raw text and `"key"` here.',
+    ],
+    ids=["escaped_backtick", "double_backtick", "unbalanced_backtick"],
+)
+def test_markup_only_repair_fails_closed_on_unsupported_source_markup(
+    intent: str,
+):
+    spec = _make_spec(intent)
+    assert markup_only_requirement_repair(
+        "text and key here", root_spec=spec,
+    ) is None
+
+
+def test_markup_only_repair_needs_one_match_across_all_root_sources():
+    spec = dataclasses.replace(
+        _make_spec("unrelated wording"),
+        constraints=(BlastRadiusConstraint(no_edits_outside=(_MARKUP_OPEN,)),),
+    )
+    ref = "pkg.store.open_store(path) returns a handle to the store file."
+    repair = markup_only_requirement_repair(ref, root_spec=spec)
+    assert repair is not None
+    assert repair.source_id == "constraints[0]"
+    assert repair.span == _MARKUP_OPEN
+
+    both = dataclasses.replace(spec, intent=_MARKUP_OPEN)
+    assert markup_only_requirement_repair(ref, root_spec=both) is None
+
+
+def _spec_with_constraint(intent: str, constraint: str) -> Spec:
+    return dataclasses.replace(
+        _make_spec(intent),
+        constraints=(BlastRadiusConstraint(no_edits_outside=(constraint,)),),
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec", "requirement_ref"),
+    [
+        pytest.param(
+            _spec_with_constraint('run `"x"` now', 'run `"""x"` now'),
+            'run "x" now', id="second_source_needs_a_quote_pair_deleted",
+        ),
+        pytest.param(
+            _make_spec('" a`""`""'), 'a""',
+            id="code_quotes_then_prose_quotes_after_a_quote",
+        ),
+        pytest.param(
+            _make_spec('Use key`""`"" first.'), 'Use key""',
+            id="span_may_end_before_or_after_the_prose_quotes",
+        ),
+        pytest.param(
+            _make_spec('Set `mode""`"" then.'), 'Set mode""',
+            id="code_span_ends_in_quotes_before_prose_quotes",
+        ),
+        pytest.param(
+            _spec_with_constraint('Write `"""doc"""` text', 'Write `"doc"` text'),
+            'Write "doc" text', id="triple_quoted_code_span_in_another_source",
+        ),
+    ],
+)
+def test_markup_only_repair_counts_every_alignment_toward_uniqueness(
+    spec: Spec, requirement_ref: str,
+):
+    assert markup_only_requirement_repair(requirement_ref, root_spec=spec) is None
+
+
+@pytest.mark.parametrize(
+    ("intent", "requirement_ref", "expected_span"),
+    [
+        ('run `"""x"` now', 'run "x" now', 'run `"""x"` now'),
+        ('Write `"""doc"""` text', 'Write "doc" text', 'Write `"""doc"""` text'),
+        ('Use key`""`" next', 'Use key" next', 'Use key`""`" next'),
+    ],
+    ids=[
+        "leading_quote_pair_deleted",
+        "outer_quote_pairs_deleted",
+        "code_quotes_before_a_prose_quote",
+    ],
+)
+def test_markup_only_repair_finds_a_match_that_drops_only_some_quote_pairs(
+    intent: str, requirement_ref: str, expected_span: str,
+):
+    repair = markup_only_requirement_repair(
+        requirement_ref, root_spec=_make_spec(intent),
+    )
+    assert repair is not None
+    assert repair.span == expected_span
+    assert (repair.start, repair.end) == (0, len(expected_span))
+
+
+def _quote_heavy_code_span(quotes_per_side: int) -> tuple[str, str]:
+    """A code span full of quotes, and a copy that dropped only its ticks."""
+    quotes = '"' * quotes_per_side
+    return f"a`{quotes}x{quotes}`b", f"a{quotes}x{quotes}b"
+
+
+def test_markup_only_repair_gives_up_beyond_its_step_bound(monkeypatch):
+    # The documentation states this number; the cases below show the bound
+    # acts, this line shows it is the documented one.
+    assert sys.modules["assay.primitives.plan"]._MARKUP_REPAIR_STEP_LIMIT == 1_000_000
+
+    small_source, small_ref = _quote_heavy_code_span(200)
+    small = markup_only_requirement_repair(
+        small_ref, root_spec=_make_spec(small_source),
+    )
+    assert small is not None
+    assert (small.span, small.start, small.end) == (
+        small_source, 0, len(small_source),
+    )
+
+    large_source, large_ref = _quote_heavy_code_span(2000)
+    large_spec = _make_spec(large_source)
+    assert markup_only_requirement_repair(large_ref, root_spec=large_spec) is None
+
+    plan_module = sys.modules["assay.primitives.plan"]
+    monkeypatch.setattr(plan_module, "_MARKUP_REPAIR_STEP_LIMIT", 10**8)
+    unbounded = markup_only_requirement_repair(large_ref, root_spec=large_spec)
+    assert unbounded is not None
+    assert (unbounded.start, unbounded.end) == (0, len(large_source))
+
+
+def _whole_pair_deletions(text: str, start: int, end: int) -> set[str]:
+    """Every result of deleting whole pairs from ``text[start:end]``.
+
+    Backticks pair from left to right into code spans; inside a code span
+    double quotes pair from left to right when there is an even number of
+    them. A range that cuts a code span has no results.
+    """
+    ticks = [index for index, char in enumerate(text) if char == "`"]
+    pairs: list[tuple[int, int]] = []
+    for opening, closing in zip(ticks[::2], ticks[1::2]):
+        if start <= opening and closing < end:
+            pairs.append((opening, closing))
+            quotes = [
+                index for index in range(opening + 1, closing)
+                if text[index] == '"'
+            ]
+            if len(quotes) % 2 == 0:
+                pairs.extend(zip(quotes[::2], quotes[1::2]))
+        elif opening < end and closing >= start:
+            return set()
+    results = set()
+    for chosen in itertools.product((False, True), repeat=len(pairs)):
+        dropped = {
+            index for drop, pair in zip(chosen, pairs) if drop for index in pair
+        }
+        results.add("".join(
+            text[index] for index in range(start, end) if index not in dropped
+        ))
+    return results
+
+
+def _short_sources(alphabet: str, longest: int) -> list[str]:
+    """Normalized texts whose backticks all pair into single-backtick spans."""
+    return [
+        text
+        for length in range(1, longest + 1)
+        for text in map("".join, itertools.product(alphabet, repeat=length))
+        if text == " ".join(text.split())
+        and "``" not in text
+        and text.count("`") % 2 == 0
+    ]
+
+
+@pytest.mark.parametrize(
+    ("alphabet", "longest", "source_count"),
+    [("a `\"", 8, 1), ("ab`\"", 6, 1), ("a`\"", 4, 2), ("a`\"", 3, 3)],
+    ids=[
+        "one_source_with_space",
+        "one_source_two_letters",
+        "two_sources",
+        "three_sources",
+    ],
+)
+def test_markup_only_repair_agrees_with_brute_force_on_short_sources(
+    alphabet: str, longest: int, source_count: int,
+):
+    labels = ("intent", "constraints[0]", "done_criteria[0]")
+    for sources in itertools.product(
+        _short_sources(alphabet, longest), repeat=source_count,
+    ):
+        places: dict[str, set[tuple[int, int, int]]] = {}
+        for which, text in enumerate(sources):
+            for start in range(len(text)):
+                for end in range(start + 1, len(text) + 1):
+                    for reference in _whole_pair_deletions(text, start, end):
+                        places.setdefault(reference, set()).add(
+                            (which, start, end)
+                        )
+        spec = cast(Spec, SimpleNamespace(
+            intent=sources[0],
+            constraints=sources[1:2],
+            done_criteria=sources[2:3],
+        ))
+        for reference in list(places) + [ref + '"' for ref in places]:
+            if (
+                reference != " ".join(reference.split())
+                or any(reference in text for text in sources)
+                or not reference.replace("`", "").replace('"', "").strip()
+            ):
+                continue
+            repair = markup_only_requirement_repair(reference, root_spec=spec)
+            found = places.get(reference, set())
+            if len(found) != 1:
+                assert repair is None, (sources, reference, sorted(found))
+                continue
+            which, start, end = next(iter(found))
+            assert repair == (
+                labels[which], sources[which][start:end], start, end,
+            ), (sources, reference)
+
+
+_MARKUP_MIXED = 'Set the "fast" mode with `--fast` and `"x"` now.'
+
+
+@pytest.mark.parametrize(
+    "requirement_ref",
+    [
+        'Set the "fast" mode with --fast and `"x"` now.',
+        'Set the "fast" mode with --fast and x now.',
+        'Set the "fast" mode with `--fast` and `x` now.',
+        'the "fast" mode with --fast',
+    ],
+    ids=[
+        "prose_quotes_kept_backticks_dropped",
+        "prose_quotes_kept_code_quotes_dropped",
+        "prose_quotes_kept_only_code_quotes_dropped",
+        "prose_quotes_kept_inner_excerpt",
+    ],
+)
+def test_markup_only_repair_keeps_prose_quotes_the_reference_copied(
+    requirement_ref: str,
+):
+    spec = _make_spec(_MARKUP_MIXED)
+    repair = markup_only_requirement_repair(requirement_ref, root_spec=spec)
+
+    assert repair is not None
+    source = dict(_root_requirement_sources(spec))["intent"]
+    assert source[repair.start:repair.end] == repair.span
+    assert repair.span.replace("`", "").replace('"', "") == (
+        requirement_ref.replace("`", "").replace('"', "")
+    )
+
+
+@pytest.mark.parametrize(
+    "requirement_ref",
+    [
+        "Set the fast mode with `--fast` and `\"x\"` now.",
+        "Set the fast mode with --fast and x now.",
+        'Set the "fast mode with --fast and x now.',
+    ],
+    ids=["prose_quotes_dropped", "prose_and_code_markup_dropped", "half_prose_pair"],
+)
+def test_markup_only_repair_rejects_prose_quote_loss_next_to_code_spans(
+    requirement_ref: str,
+):
+    spec = _make_spec(_MARKUP_MIXED)
+    assert markup_only_requirement_repair(requirement_ref, root_spec=spec) is None
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "Run `tool --x` first. Example: ```\ncode\n``` end.",
+        "Run `tool --x` first. Then ``a`b`` later.",
+        "Run `tool --x` first. A stray ` later.",
+        "Run `tool --x` first. Then \\`raw\\` later.",
+    ],
+    ids=["fence_later", "double_backtick_later", "odd_backtick_later", "escaped_later"],
+)
+def test_markup_only_repair_ignores_unsupported_markup_after_the_span(
+    intent: str,
+):
+    spec = _make_spec(intent)
+    repair = markup_only_requirement_repair("Run tool --x first.", root_spec=spec)
+
+    assert repair is not None
+    assert repair.span == "Run `tool --x` first."
+    assert repair.start == 0
+
+
+@pytest.mark.parametrize(
+    ("intent", "requirement_ref"),
+    [
+        ("Example: ```code``` end. Run `tool --x` first.", "Run tool --x first."),
+        ("A stray ` early. Run `tool --x` first.", "Run tool --x first."),
+        ("Run `tool --x` ```code``` end.", "Run tool --x code end."),
+        ("Run `tool --x````code``` end.", "Run tool --x"),
+    ],
+    ids=["fence_before", "odd_backtick_before", "fence_inside", "touches_fence"],
+)
+def test_markup_only_repair_fails_closed_at_or_after_unsupported_markup(
+    intent: str, requirement_ref: str,
+):
+    spec = _make_spec(intent)
+    assert markup_only_requirement_repair(requirement_ref, root_spec=spec) is None
+
+
+def test_markup_only_repair_is_exported_as_public_api():
+    import assay.primitives as primitives
+
+    plan_module = sys.modules["assay.primitives.plan"]
+    assert "markup_only_requirement_repair" in primitives.__all__
+    assert "markup_only_requirement_repair" in plan_module.__all__
+    assert primitives.markup_only_requirement_repair is (
+        markup_only_requirement_repair
+    )
+
+
+@pytest.mark.parametrize(
+    ("requirement_ref", "expected_span"),
+    [
+        ("The store keeps a `records` key at the top level.", _MARKUP_RECORDS),
+        ("The store keeps a records key at the top level.", _MARKUP_RECORDS),
+        ("The pkg.store.Store class reports hits and misses counts.", _MARKUP_COUNTS),
+    ],
+    ids=["quotes", "backticks_and_quotes", "several_spans"],
+)
+def test_code_span_quote_loss_gets_exact_hint_but_stays_invalid(
+    requirement_ref: str, expected_span: str,
+):
+    spec = _make_spec(_MARKUP_INTENT)
+    payload = copy.deepcopy(_DAG_OK)
+    payload["tiers"][0]["slices"][0]["directive"]["requirement_refs"] = [
+        requirement_ref,
+    ]
+    dag = _parse_tier_dag(payload)
+    assert dag is not None
+
+    findings = _requirement_ref_source_findings(dag, root_spec=spec, round_index=0)
+
+    assert len(findings) == 1
+    assert findings[0].severity == "High"
+    hint = json.loads(
+        findings[0].evidence[0].excerpt.split("canonical_replacement=", 1)[1]
+    )
+    assert hint["source_id"] == "intent"
+    assert hint["exact_citable_text"] == expected_span
+    span = hint["normalized_source_span"]
+    source = dict(_root_requirement_sources(spec))["intent"]
+    assert source[span["start"]:span["end"]] == expected_span
+    payload["tiers"][0]["slices"][0]["directive"]["requirement_refs"] = [
+        expected_span,
+    ]
+    corrected = _parse_tier_dag(payload)
+    assert corrected is not None
+    assert _requirement_ref_source_findings(
+        corrected, root_spec=spec, round_index=1,
+    ) == ()
+
+
 def test_plan_candidate_transform_identity_preserves_candidate(tmp_path: Path):
     seen = []
 
@@ -5211,6 +5699,150 @@ def test_plan_rejects_parallel_tier_conflict_and_replans(tmp_path: Path, caplog)
         )
     assert outcome.spec.tier_dag is None  # conflicting DAG never adopted
     assert "parallel-tier file conflict" in caplog.text
+
+
+def _gate_failing_payload(gate: str) -> tuple[dict, PlanPolicy]:
+    if gate == "conflict":
+        return copy.deepcopy(_DAG_CONFLICT), PlanPolicy()
+    payload = copy.deepcopy(_DAG_OK)
+    directive = payload["tiers"][0]["slices"][0]["directive"]
+    if gate == "empty_scope":
+        directive["files_in_scope"] = []
+        return payload, PlanPolicy(max_verification_only_empty_scope_slices=0)
+    directive["requirement_refs"] = ["not copied from root authority"]
+    return payload, PlanPolicy()
+
+
+_GATES = ("conflict", "empty_scope", "requirement_ref")
+
+
+def _gate_corrected_payload(gate: str) -> dict:
+    if gate != "conflict":
+        return copy.deepcopy(_DAG_OK)
+    payload = copy.deepcopy(_DAG_CONFLICT)
+    payload["tiers"][0]["slices"][1]["directive"]["files_in_scope"] = [
+        "src/y.py",
+    ]
+    return payload
+
+
+@pytest.mark.parametrize("gate", _GATES)
+def test_fixed_candidate_gate_log_names_terminal_end_not_replan(
+    tmp_path: Path, caplog, gate: str,
+):
+    import logging
+
+    payload, policy = _gate_failing_payload(gate)
+    candidate = _parse_tier_dag(payload)
+    assert candidate is not None
+    calls, review_fn = _scripted_typed_review([])
+    with caplog.at_level(logging.WARNING, logger="assay.primitives.plan"):
+        outcome = plan(
+            _make_spec(),
+            candidate_dag=candidate,
+            critic_backend=object(),
+            judge_backend=object(),
+            corpus=Corpus(tmp_path),
+            critic_rubric=_rubric("critic"),
+            judge_rubric=_rubric("judge"),
+            policy=policy,
+            review_fn=review_fn,
+        )
+
+    assert calls == []
+    assert outcome.status == "candidate_validation_rejected"
+    assert "re-plan" not in caplog.text
+    assert "repeated" not in caplog.text
+    assert "fixed candidate failed" in caplog.text
+    assert "deterministic candidate check(s)" in caplog.text
+    assert "terminating before review" in caplog.text
+
+
+@pytest.mark.parametrize("gate", _GATES)
+def test_zero_repair_gate_log_names_terminal_end_not_replan(
+    tmp_path: Path, caplog, gate: str,
+):
+    import logging
+
+    payload, policy = _gate_failing_payload(gate)
+    policy = dataclasses.replace(
+        policy, max_critique_rounds=1, judge_required=False,
+        breaker_required=False, persistence_veto_threshold=99,
+    )
+    with caplog.at_level(logging.WARNING, logger="assay.primitives.plan"):
+        outcome, planner, critic, _ = _plan_with_scripts(
+            _make_spec(), Corpus(tmp_path),
+            planner=[json.dumps(payload)],
+            critic=[],
+            policy=policy,
+            candidate_validator=lambda _candidate: (),
+            max_candidate_validation_repairs=0,
+        )
+
+    assert outcome.status == "planner_contract_failure"
+    assert len(planner.invocations) == 1
+    assert not critic.invocations
+    assert "re-plan" not in caplog.text
+    assert "repeated" not in caplog.text
+    assert "no correction allowed" in caplog.text
+    assert "terminating before review" in caplog.text
+
+
+@pytest.mark.parametrize("gate", _GATES)
+def test_granted_repair_gate_log_names_the_correction_not_replan(
+    tmp_path: Path, caplog, gate: str,
+):
+    import logging
+
+    payload, policy = _gate_failing_payload(gate)
+    policy = dataclasses.replace(
+        policy, max_critique_rounds=0, judge_required=False,
+        breaker_required=False, persistence_veto_threshold=99,
+    )
+    with caplog.at_level(logging.WARNING, logger="assay.primitives.plan"):
+        outcome, planner, critic, _ = _plan_with_scripts(
+            _make_spec(), Corpus(tmp_path),
+            planner=[
+                json.dumps(payload), json.dumps(_gate_corrected_payload(gate)),
+            ],
+            critic=[_VERDICT_PASS],
+            policy=policy,
+            candidate_validator=lambda _candidate: (),
+            max_candidate_validation_repairs=1,
+        )
+
+    assert outcome.accepted
+    assert len(planner.invocations) == 2
+    assert "granting correction 1/1 before review" in caplog.text
+    assert "re-plan" not in caplog.text
+    assert "terminating" not in caplog.text
+
+
+@pytest.mark.parametrize("gate", _GATES)
+def test_unconditional_gate_log_says_feeding_back_for_replan(
+    tmp_path: Path, caplog, gate: str,
+):
+    import logging
+
+    payload, policy = _gate_failing_payload(gate)
+    policy = dataclasses.replace(
+        policy, max_critique_rounds=1, judge_required=False,
+        breaker_required=False, persistence_veto_threshold=99,
+    )
+    with caplog.at_level(logging.WARNING, logger="assay.primitives.plan"):
+        outcome, planner, _, _ = _plan_with_scripts(
+            _make_spec(), Corpus(tmp_path),
+            planner=[
+                json.dumps(payload), json.dumps(_gate_corrected_payload(gate)),
+            ],
+            critic=[_VERDICT_PASS],
+            policy=policy,
+        )
+
+    assert outcome.accepted
+    assert len(planner.invocations) == 2
+    assert caplog.text.count("feeding back for re-plan") == 1
+    assert "terminating" not in caplog.text
 
 
 def _dag_with_read_only_reference():

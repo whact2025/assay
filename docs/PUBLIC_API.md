@@ -243,6 +243,21 @@ dependencies or cycles.
 `PlanPolicy.breaker_required` is currently carried as consumer metadata; this
 primitive does not route or execute a breaker role.
 
+`markup_only_requirement_repair(requirement_ref, *, root_spec)` is the pure
+predicate behind the requirement-reference repair hint. For a reference that
+fails the exact source check and differs from exactly one root span only by
+whole backtick pairs and whole double-quote pairs inside code spans, it
+returns a `RequirementRefRepair(source_id, span, start, end)` with
+end-exclusive offsets in the whitespace-normalized source; otherwise `None`.
+Every way of deleting whole pairs is tried, so a reference that two spans
+can both produce gets `None`. Double quotes outside code spans must be
+copied as they are; a reference that drops one gets `None`, and so does a
+span that reaches a fence, a multi-backtick span or an escaped or unpaired
+backtick. The search is bounded; a call that would need more than a million
+alignment steps returns `None`. It changes nothing, and `plan` still rejects
+the original reference; the conditions are listed in the
+[architecture reference](ASSAY_ARCHITECTURE.md).
+
 ### `review`
 
 Reviews bytes, a Path, or an existing `sha256:...` artifact-reference string
