@@ -245,9 +245,9 @@ from assay.corpus import (
 ```
 
 The primitives package re-exports selected controls such as
-`RuleContextRequiredError`, `GitCaptureError`, and
-`ReviewResponseRepairPolicy`. Other specialized errors are imported from the
-module that owns them:
+`RuleContextRequiredError`, `GitCaptureError`, `ReviewResponseRepairPolicy`,
+`markup_only_requirement_repair`, and `RequirementRefRepair`. Other
+specialized errors are imported from the module that owns them:
 
 ```python
 from assay.primitives.bench import BenchRunnerError

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from .validate import RuleContextRequiredError, validate
-from .plan import plan
+from .plan import RequirementRefRepair, markup_only_requirement_repair, plan
 from .review import ReviewResponseRepairPolicy, review
 from .bench import bench
 from .implement import GitCaptureError, capture_workspace_delta, implement
@@ -19,6 +19,8 @@ __all__ = [
     "validate",
     "RuleContextRequiredError",
     "plan",
+    "markup_only_requirement_repair",
+    "RequirementRefRepair",
     "review",
     "ReviewResponseRepairPolicy",
     "bench",

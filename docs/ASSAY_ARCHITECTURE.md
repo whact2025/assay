@@ -1217,17 +1217,33 @@ errors) before executing an accepted candidate.
 
 An invalid requirement reference may receive an exact-source repair hint;
 the hint does not make it valid. Besides exact legacy display wrappers, the
-planner recognizes omission of complete single-backtick pairs when the
-backtick-free wording identifies exactly one span across all root sources.
-It supplies the canonical quotation and end-exclusive offsets in the
-whitespace-normalized root catalog. Ambiguous spans, changed wording/case or
-punctuation, added or partial delimiters, and unsupported escaped/repeated
-delimiters receive no such hint. Quotes must start outside a code span; an
-unsupported delimiter in the preceding source also suppresses this optional
-hint conservatively. Only `requirement_refs` may change during the
-existing bounded source-linkage correction. The corrected candidate must
-pass the unchanged exact-source gate and normal Critic/Judge review; no root
-text is rewritten and no generated feedback becomes requirement authority.
+hint comes from the public pure predicate
+`assay.primitives.markup_only_requirement_repair`. For a reference that fails
+the exact check, it locates placements with backticks and double quotes
+deleted from the reference and from each root source. A placement matches when,
+widened only over adjacent delimiters to whole single-backtick code spans, the
+reference is that span with whole backtick pairs and whole double-quote pairs
+inside code spans deleted and nothing else changed; double quotes outside code
+spans must be copied. Every way of deleting whole pairs is tried for every
+candidate span, so every span that yields the reference counts, and exactly
+one match across intent, constraints and done criteria is required. The
+search is bounded: a call that would need more than a million alignment
+steps returns `None`. It returns the canonical quotation, its source id and
+end-exclusive offsets in the whitespace-normalized root catalog, or `None`.
+Ambiguous spans, changed wording/case or punctuation, quotes lost outside a
+code span, added or partial delimiters, any backslash in the reference or span,
+and a placement that reaches backtick markup the parser does not interpret (a
+fence, a multi-backtick span, an escaped or unpaired backtick, or any text
+after one in the same source) receive no hint; such markup later in the source
+does not suppress a hint for an earlier span, unless the reference's wording
+occurs again at or after it, which counts as a second match.
+Only `requirement_refs` may change during the existing bounded source-linkage
+correction. Within `plan`, the corrected candidate must pass the unchanged
+exact-source gate and normal Critic/Judge review; no root text is rewritten
+and no generated feedback becomes requirement authority. A consumer may apply
+the predicate's span itself (for example in a `candidate_transform`); that is
+the consumer's policy, and the transformed candidate still passes the same
+exact gate.
 
 The fallback parser turns non-JSON, missing structures, and parseable JSON of
 the wrong shape into a failed attempt that is fed back to the Planner. A slice,
