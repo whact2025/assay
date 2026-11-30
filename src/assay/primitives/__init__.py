@@ -6,7 +6,16 @@
 from __future__ import annotations
 
 from .validate import RuleContextRequiredError, validate
-from .plan import RequirementRefRepair, markup_only_requirement_repair, plan
+from .plan import (
+    CandidateCorrectionGrant,
+    CandidateCorrectionPrompt,
+    RequirementRefRepair,
+    candidate_correction_grants,
+    candidate_correction_guard,
+    markup_only_requirement_repair,
+    plan,
+    render_candidate_correction_prompt,
+)
 from .review import ReviewResponseRepairPolicy, review
 from .bench import bench
 from .implement import GitCaptureError, capture_workspace_delta, implement
@@ -21,6 +30,11 @@ __all__ = [
     "plan",
     "markup_only_requirement_repair",
     "RequirementRefRepair",
+    "candidate_correction_guard",
+    "candidate_correction_grants",
+    "CandidateCorrectionGrant",
+    "render_candidate_correction_prompt",
+    "CandidateCorrectionPrompt",
     "review",
     "ReviewResponseRepairPolicy",
     "bench",

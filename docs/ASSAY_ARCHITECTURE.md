@@ -1172,7 +1172,93 @@ process identity.
 Planner call, repair, or compaction; disallows Planner tool authority; and
 requires one Critic and one Judge even if the supplied policy disables Judge.
 Only two passes install the DAG. Every other result remains diagnostic and a
-revision must arrive in a new invocation.
+revision must arrive in a new invocation. A deterministic rejection records a
+`candidate_validation` verdict. The reasoning of a terminal one says that a
+fixed candidate permits no correction and revised bytes require a new
+invocation; in generated mode it says instead that no correction is allowed
+(allowance 0) or how many of the allowed corrections were used. A rejection
+that is followed by a correction says "one bounded Planner-only correction was
+authorized."
+
+A caller that obtains revised bytes for a rejected fixed candidate does so
+outside `plan`. `render_candidate_correction_prompt(spec, candidate_dag,
+findings, *, backend, prompt_toolset=None, policy=None)` returns the system
+prompt, user message and response schema of the planner repair prompt; it
+invokes no backend or model, and only reads the backend's name and features and
+the prompt toolset's tool descriptors. The bytes equal the repair `plan` sends
+when its `candidate_validator` rejects the candidate of its first planner call
+(as the validator received it, after any `candidate_transform`), with no
+earlier planner feedback, the same spec, policy and prompt toolset, and no
+invocation tools. For findings of the gates `plan` runs after the validator,
+`plan`'s own repair can differ in two ways that the rendered prompt leaves out:
+a slice bound relative to the first candidate to pass the candidate validator,
+where the policy's `cumulative_inflation_ratio` is finite and that bound is
+lower than `max_total_slices` or no `max_total_slices` is set (with the "Hard
+plan bounds" heading and its closing sentence when the policy sets neither
+`max_total_slices` nor `max_total_tiers`), and, for a plan-size finding, a
+"Required bounded compaction repair" section. The findings pass
+through the filter of `plan`'s own repair feedback, which drops inactive
+findings and keeps the later of two findings with the same key;
+`docs/PUBLIC_API.md` states the key.
+
+`candidate_correction_guard(before=, after=, findings=)` checks the revised DAG
+per slice before the caller submits it in a new fixed-candidate invocation.
+Grants come only from the deterministic findings that the correction prompt for
+the same findings carries, so nothing grants that the planner is not shown.
+Which fields on which slice they grant comes from their `category`, evidence
+`kind` and evidence `location` only; the paths a scope may gain come from
+their `targets`. Each (category, kind) of a fixed table, which
+`docs/PUBLIC_API.md` lists, grants a fixed set of fields, and only when the
+location equals the one form pinned for it, such as `<tier>.<slice>.intent`
+for a `scope_omits_referenced_path` finding or `<tier>:<slice>` for an empty
+slice, rendered from exactly one of `before`'s own tier and slice pairs. For a
+conflict between sibling slices the form names one pair of slices of a tier,
+and both are granted. Ids, excerpts and suggested actions grant nothing; a
+(category, kind) outside the table grants nothing, and so do a location that
+more than one pair renders, a tier's own id and a location that a planner's
+tier and slice ids make equal to a DAG-level root or begin with one followed
+by a dot. `candidate_correction_grants` returns the typed per-slice grants in
+the order the DAG lists its tiers and their slices, not the topological order.
+
+A tier or slice added, removed, moved or renamed (a reorder is a move), or
+another tier attribute changed (`depends_on`, `smoke_bench_config`), is
+refused by one finding returned alone. A slice without a grant must not
+change; a slice with one may change only its granted directive fields (every
+directive field is compared), and its `files_in_scope` and `creates_paths`
+together may gain only paths in the `targets` of the findings that grant that
+slice a scope field. One allowance, for a slice whose grant does not include
+`read_only_references`: if it gains any of those targets, it may drop exactly
+all of its own read-only references to the targets it gains or to a path under
+one of them, which would otherwise cite files it edits, and nothing else;
+keeping them all is also admitted. Each violation is one Critical
+`candidate_correction` finding.
+
+The bounded candidate-validation repair inside `plan`
+(`max_candidate_validation_repairs`) keeps its own field-level guard, except
+for a finding of category `read_only_source_invalid` with evidence kind
+`source_reference_validation`. Such a finding is no longer read for a text
+grant: an evidence entry at the pinned form
+`<tier>.<slice>.read_only_references` grants `read_only_references` and
+`intent` on the slice it names, and an entry at `tier_dag.read_only_references`
+grants `read_only_references` on every slice. If the candidate's slice ids
+repeat, an entry at `<tier>.<slice>.read_only_references` grants nothing, not
+even on the slice it names; an entry at `tier_dag.read_only_references` still
+grants `read_only_references` on every slice. A finding of the same category
+none of whose evidence entries is of kind `source_reference_validation` is
+read for a text grant as before.
+When a bounded repair is refused for an unrelated change and located findings
+grant, the excerpt of its `candidate_repair_unrelated_delta` finding ends with
+`; that repair was also allowed [<fields>] on slice '<id>'`, one entry per
+slice in the order the DAG lists them, joined by ` and `, the id printed as a
+Python repr; its `allowed fields were [...]` list no longer includes
+`read_only_references` for a located finding. On a following repair, the
+excerpt of an evidence entry of kind `candidate_repair_delta` in a finding of
+category `other` is read for a text grant only up to the first `; that repair
+was also allowed`, also when a caller's own validator supplies it, so that tail
+grants nothing. Both allowances are deliberate: the reference drop of a slice
+that gains one of its granted targets in a correction, above, and in the
+bounded repair a candidate-wide reference finding granting
+`read_only_references` on every slice.
 
 Each planner invocation advertises a strict TierDAG JSON Schema. Parsed scope
 paths are normalized to the project execution root: a leading
