@@ -43,6 +43,7 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -122,9 +123,12 @@ Rules:
   `reference_id`, exact project-relative POSIX `path`, whole-file `sha256`
   (`sha256:` plus 64 lowercase hex digits), and inclusive 1-based `start_line`
   and `end_line`. Use an empty array when none are needed. Do not invent
-  hashes or line locators. Refer to the stable ID in intent; retain the exact
-  path and locator in the structured reference. These references grant no
-  write permission and do not supersede the authoritative root requirements.
+  hashes or line locators. Refer to a read-only reference in intent only by
+  its `reference_id`, never by its path. Retain the exact path and locator in
+  the structured reference. Never cite a file in the slice's own
+  `files_in_scope` or `creates_paths` as a read-only reference. These
+  references grant no write permission and do not supersede the
+  authoritative root requirements.
 - Each directive declares `requirement_refs`, an array of exact contiguous
   excerpts copied from the root Spec's intent, constraints, or done criteria.
   Whitespace may be normalized, but wording, case, and punctuation must not be
@@ -1767,6 +1771,13 @@ _CANDIDATE_VALIDATOR_REPAIR_FIELD_OVERRIDES = {
     ),
 }
 
+# Findings whose grant in the bounded candidate-validation repair is the
+# per-slice correction grant of the slice their location names, never a field
+# their text spells.
+_CANDIDATE_REPAIR_LOCATED_GRANT_KEYS = frozenset({
+    ("read_only_source_invalid", "source_reference_validation"),
+})
+
 
 def _candidate_repair_changed_fields(
     before: TierDAG,
@@ -1898,6 +1909,16 @@ def _candidate_repair_allowed_fields(
     for finding in findings:
         matched = False
         for evidence in finding.evidence:
+            if (finding.category, evidence.kind) in (
+                _CANDIDATE_REPAIR_LOCATED_GRANT_KEYS
+            ):
+                # Granted on the slice its location names (see
+                # _candidate_repair_located_fields); its text grants nothing.
+                # The candidate-wide location grants the references field.
+                if evidence.location == "tier_dag.read_only_references":
+                    allowed.add("read_only_references")
+                matched = True
+                continue
             override = _CANDIDATE_VALIDATOR_REPAIR_FIELD_OVERRIDES.get(
                 (finding.category, evidence.kind)
             )
@@ -1906,7 +1927,9 @@ def _candidate_repair_allowed_fields(
             allowed.update(override)
             matched = True
         if not matched:
-            fallback_findings.append(finding)
+            fallback_findings.append(
+                _without_located_grant_tail(finding)
+            )
 
     rendered = json.dumps(
         [_finding_handoff(finding) for finding in fallback_findings],
@@ -1937,6 +1960,36 @@ def _candidate_repair_allowed_fields(
     return frozenset(allowed)
 
 
+# Start of the delta excerpt's tail that names the located per-slice grants
+# the rejected repair was allowed; the tail grants nothing on a next repair.
+_CANDIDATE_REPAIR_LOCATED_TAIL = "; that repair was also allowed"
+
+
+def _without_located_grant_tail(finding: Finding) -> Finding:
+    """Drop the located-grant tail from a delta finding's excerpt.
+
+    The tail names fields granted on one slice and a planner-chosen slice id;
+    read as text on the next repair it would grant them on every slice.
+    """
+
+    if finding.category != "other":
+        return finding
+    return dataclasses.replace(
+        finding,
+        evidence=tuple(
+            dataclasses.replace(
+                evidence,
+                excerpt=evidence.excerpt.split(
+                    _CANDIDATE_REPAIR_LOCATED_TAIL, 1,
+                )[0],
+            )
+            if evidence.kind == "candidate_repair_delta"
+            else evidence
+            for evidence in finding.evidence
+        ),
+    )
+
+
 def _candidate_repair_delta_finding(
     *,
     before: TierDAG,
@@ -1960,9 +2013,21 @@ def _candidate_repair_delta_finding(
         # same path to the other bucket necessarily changes both fields.
         # Grant the paired delta only when no slice gains or loses any path.
         allowed = allowed | _SCOPE_REPAIR_FIELDS
-    unexpected = tuple(sorted(changed - allowed))
+    unexpected = tuple(sorted(
+        changed - allowed - _candidate_repair_located_fields(
+            before=before, after=after, findings=findings,
+        )
+    ))
     if not unexpected:
         return None
+    located_grants = " and ".join(
+        f"{sorted(fields)} on slice {slice_id!r}"
+        for slice_id, fields in _candidate_repair_located_grants(
+            before, findings,
+        ).items()
+    )
+    if located_grants:
+        located_grants = f"{_CANDIDATE_REPAIR_LOCATED_TAIL} {located_grants}"
     return Finding(
         id="candidate_repair_unrelated_delta",
         severity="Critical",
@@ -1973,7 +2038,7 @@ def _candidate_repair_delta_finding(
                 location="tier_dag",
                 excerpt=(
                     f"repair changed unrelated fields {list(unexpected)}; "
-                    f"allowed fields were {sorted(allowed)}"
+                    f"allowed fields were {sorted(allowed)}{located_grants}"
                 ),
             ),
         ),
@@ -1984,6 +2049,541 @@ def _candidate_repair_delta_finding(
         source="deterministic",
     )
 
+
+# Directive fields one correction may change on the slice a deterministic
+# finding is located on, keyed by the finding's category and evidence kind.
+# A pair that is not listed grants nothing.
+_CANDIDATE_CORRECTION_FIELD_GRANTS: Mapping[tuple[str, str], frozenset[str]] = (
+    MappingProxyType({
+        ("scope_omits_referenced_path", "intent_text_scan"): frozenset(
+            {"intent", "files_in_scope", "blast_radius"}
+        ),
+        ("read_only_source_invalid", "source_reference_validation"): frozenset(
+            {"read_only_references", "intent"}
+        ),
+        ("phantom_reference", "filesystem_check"): _SCOPE_REPAIR_FIELDS,
+        ("scope_escape", "path_containment"): _SCOPE_REPAIR_FIELDS,
+        ("overwrite_collision", "filesystem_check"): _SCOPE_REPAIR_FIELDS,
+        ("phantom_anchor", "filesystem_check"): frozenset({"creates_paths"}),
+        ("creates_path_not_file", "plan_structure"): frozenset(
+            {"creates_paths"}
+        ),
+        ("slice_identity_mismatch", "plan_structure"): frozenset({"slice_id"}),
+        ("blast_radius", "directive_path"): _SCOPE_REPAIR_FIELDS,
+        ("blast_radius", "scope_size"): frozenset(
+            {"blast_radius", *_SCOPE_REPAIR_FIELDS}
+        ),
+        ("creates_declaration", "intent_excerpt"): frozenset(
+            {"intent", "creates_paths"}
+        ),
+        ("deletion", "intent_excerpt"): frozenset({"intent"}),
+        ("phantom_symbol", "intent_symbol"): frozenset({"intent"}),
+        ("ungrounded_citation", "intent_cite"): frozenset({"intent"}),
+        ("verify_mode", "directive_field"): frozenset({"verify_mode"}),
+        ("other", "missing_requirement_ref"): frozenset({"requirement_refs"}),
+        ("other", "non_root_requirement_ref"): frozenset({"requirement_refs"}),
+        ("other", "empty_plan_scope"): _SCOPE_REPAIR_FIELDS,
+        ("other", "parallel_conflict"): _SCOPE_REPAIR_FIELDS,
+    })
+)
+
+# The one location form each entry of the grant table is emitted at. A
+# finding located in any other form grants nothing.
+_CANDIDATE_SLICE_INTENT_FORM = "tier_dag[<tier>].slices[<slice>].directive.intent"
+_CANDIDATE_CORRECTION_LOCATION_FORMS: Mapping[tuple[str, str], str] = (
+    MappingProxyType({
+        ("scope_omits_referenced_path", "intent_text_scan"):
+            "<tier>.<slice>.intent",
+        ("read_only_source_invalid", "source_reference_validation"):
+            "<tier>.<slice>.read_only_references",
+        ("phantom_reference", "filesystem_check"):
+            "<tier>.<slice>.files_in_scope",
+        ("scope_escape", "path_containment"): "<tier>.<slice>.<scope field>",
+        ("overwrite_collision", "filesystem_check"):
+            "<tier>.<slice>.creates_paths",
+        ("phantom_anchor", "filesystem_check"): "<tier>.<slice>.creates_paths",
+        ("creates_path_not_file", "plan_structure"):
+            "<tier>.<slice>.creates_paths",
+        ("slice_identity_mismatch", "plan_structure"):
+            "<tier>.<slice>.directive.slice_id",
+        ("blast_radius", "directive_path"): "tier_dag[<tier>].slices[<slice>]",
+        ("blast_radius", "scope_size"): "tier_dag[<tier>].slices[<slice>]",
+        ("creates_declaration", "intent_excerpt"): _CANDIDATE_SLICE_INTENT_FORM,
+        ("deletion", "intent_excerpt"): _CANDIDATE_SLICE_INTENT_FORM,
+        ("phantom_symbol", "intent_symbol"): _CANDIDATE_SLICE_INTENT_FORM,
+        ("ungrounded_citation", "intent_cite"): _CANDIDATE_SLICE_INTENT_FORM,
+        ("verify_mode", "directive_field"):
+            "tier_dag[<tier>].slices[<slice>].directive.verify_mode",
+        ("other", "missing_requirement_ref"):
+            "tiers[<i>].slices[<j>].directive.requirement_refs",
+        ("other", "non_root_requirement_ref"):
+            "tiers[<i>].slices[<j>].directive.requirement_refs[<k>]",
+        ("other", "empty_plan_scope"): "<tier>:<slice>",
+        ("other", "parallel_conflict"): "<tier>:<slice>|<slice>",
+    })
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class CandidateCorrectionGrant:
+    """What one correction may change on one slice of a candidate.
+
+    ``fields`` are directive field names. ``scope_paths`` are the only paths
+    the slice's ``files_in_scope`` and ``creates_paths`` together may gain.
+    """
+
+    tier_id: str
+    slice_id: str
+    fields: frozenset[str]
+    scope_paths: frozenset[str]
+
+
+# Roots of locations that findings use for the whole plan, not for one slice.
+_CANDIDATE_DAG_LEVEL_LOCATION_ROOTS = (
+    "tier_dag", "spec", "reconcile", "project_context", "plan",
+)
+
+
+def _candidate_slice_locations(
+    dag: TierDAG,
+) -> dict[tuple[str, str], frozenset[tuple[int, int]]]:
+    """Map each (location form, exact location) of the slices to positions.
+
+    Locations are rendered from the plan's own tier and slice pairs. A
+    location that two different pairs render, a tier's own id and a location
+    under a DAG-level root are left out, so a finding located there names no
+    slice.
+    """
+
+    rendered: dict[str, set[frozenset[tuple[int, int]]]] = {}
+    forms: dict[tuple[str, str], frozenset[tuple[int, int]]] = {}
+
+    def add(
+        form: str, location: str, positions: frozenset[tuple[int, int]],
+    ) -> None:
+        rendered.setdefault(location, set()).add(positions)
+        forms[(form, location)] = positions
+
+    for tier_index, tier in enumerate(dag.tiers):
+        for slice_index, candidate_slice in enumerate(tier.slices):
+            position = frozenset({(tier_index, slice_index)})
+            tier_id, slice_id = tier.tier_id, candidate_slice.id
+            for field_name in (
+                "intent", "files_in_scope", "creates_paths",
+                "read_only_references", "directive.slice_id",
+            ):
+                add(
+                    f"<tier>.<slice>.{field_name}",
+                    f"{tier_id}.{slice_id}.{field_name}",
+                    position,
+                )
+            for field_name in ("files_in_scope", "creates_paths"):
+                add(
+                    "<tier>.<slice>.<scope field>",
+                    f"{tier_id}.{slice_id}.{field_name}",
+                    position,
+                )
+            for suffix in ("", ".directive.intent", ".directive.verify_mode"):
+                add(
+                    f"tier_dag[<tier>].slices[<slice>]{suffix}",
+                    f"tier_dag[{tier_id}].slices[{slice_id}]{suffix}",
+                    position,
+                )
+            add("<tier>:<slice>", f"{tier_id}:{slice_id}", position)
+            requirement_location = (
+                f"tiers[{tier_index}].slices[{slice_index}]"
+                ".directive.requirement_refs"
+            )
+            add(
+                "tiers[<i>].slices[<j>].directive.requirement_refs",
+                requirement_location,
+                position,
+            )
+            for ref_index in range(
+                len(candidate_slice.directive.requirement_refs)
+            ):
+                add(
+                    "tiers[<i>].slices[<j>].directive.requirement_refs[<k>]",
+                    f"{requirement_location}[{ref_index}]",
+                    position,
+                )
+        for (first_index, first), (second_index, second) in (
+            itertools.permutations(enumerate(tier.slices), 2)
+        ):
+            add(
+                "<tier>:<slice>|<slice>",
+                f"{tier.tier_id}:{first.id}|{second.id}",
+                frozenset({
+                    (tier_index, first_index), (tier_index, second_index),
+                }),
+            )
+    tier_ids = {tier.tier_id for tier in dag.tiers}
+    return {
+        (form, location): positions
+        for (form, location), positions in forms.items()
+        if len(rendered[location]) == 1
+        and location not in tier_ids
+        and not any(
+            # Planner-chosen ids that spell a DAG-level location name no slice.
+            location == root or location.startswith(root + ".")
+            for root in _CANDIDATE_DAG_LEVEL_LOCATION_ROOTS
+        )
+    }
+
+
+def _candidate_correction_position_grants(
+    dag: TierDAG,
+    findings: tuple[Finding, ...],
+) -> dict[tuple[int, int], tuple[frozenset[str], frozenset[str]]]:
+    locations = _candidate_slice_locations(dag)
+    fields: dict[tuple[int, int], set[str]] = {}
+    paths: dict[tuple[int, int], set[str]] = {}
+    # Only a deterministic finding that the correction prompt for the same
+    # findings carries grants: the findings the renderer's own filter keeps.
+    shown, _ = _active_planner_feedback(tuple(findings), ())
+    for finding in shown:
+        if finding.source != "deterministic":
+            continue
+        for evidence in finding.evidence:
+            key = (finding.category, evidence.kind)
+            granted = _CANDIDATE_CORRECTION_FIELD_GRANTS.get(key)
+            positions = locations.get((
+                _CANDIDATE_CORRECTION_LOCATION_FORMS.get(key, ""),
+                evidence.location,
+            ))
+            if granted is None or positions is None:
+                continue
+            for position in positions:
+                fields.setdefault(position, set()).update(granted)
+                scope_paths = paths.setdefault(position, set())
+                if granted & _SCOPE_REPAIR_FIELDS:
+                    scope_paths.update(finding.targets)
+    return {
+        position: (frozenset(fields[position]), frozenset(paths[position]))
+        for position in sorted(fields)
+    }
+
+
+def _candidate_repair_located_grants(
+    before: TierDAG,
+    findings: tuple[Finding, ...],
+) -> dict[str, frozenset[str]]:
+    """Map each slice id to its located grant in the bounded repair.
+
+    A finding keyed in ``_CANDIDATE_REPAIR_LOCATED_GRANT_KEYS`` grants its
+    correction-table fields on the one slice its pinned location form names
+    in ``before``. The slices come in the order the DAG lists its tiers and
+    their slices. A candidate whose slice ids repeat grants nothing.
+    """
+
+    locations = _candidate_slice_locations(before)
+    granted: dict[tuple[int, int], set[str]] = {}
+    for finding in findings:
+        for evidence in finding.evidence:
+            key = (finding.category, evidence.kind)
+            if key not in _CANDIDATE_REPAIR_LOCATED_GRANT_KEYS:
+                continue
+            positions = locations.get(
+                (_CANDIDATE_CORRECTION_LOCATION_FORMS[key], evidence.location),
+                frozenset(),
+            )
+            for position in positions:
+                granted.setdefault(position, set()).update(
+                    _CANDIDATE_CORRECTION_FIELD_GRANTS[key]
+                )
+    slice_ids = {
+        candidate_slice.id
+        for tier in before.tiers
+        for candidate_slice in tier.slices
+    }
+    if len(slice_ids) != _slice_count(before):
+        return {}
+    return {
+        before.tiers[tier_index].slices[slice_index].id: frozenset(
+            granted[(tier_index, slice_index)]
+        )
+        for tier_index, slice_index in sorted(granted)
+    }
+
+
+def _candidate_repair_located_fields(
+    *,
+    before: TierDAG,
+    after: TierDAG,
+    findings: tuple[Finding, ...],
+) -> frozenset[str]:
+    """Return the fields a bounded repair changed only where granted.
+
+    The grants are those of :func:`_candidate_repair_located_grants`. A field
+    counts only when every slice it changed on holds that grant.
+    """
+
+    granted = _candidate_repair_located_grants(before, findings)
+    before_slices = {
+        candidate_slice.id: candidate_slice
+        for tier in before.tiers
+        for candidate_slice in tier.slices
+    }
+    if not granted:
+        return frozenset()
+    after_slices = {
+        candidate_slice.id: candidate_slice
+        for tier in after.tiers
+        for candidate_slice in tier.slices
+    }
+    located: set[str] = set()
+    for field_name in set().union(*granted.values()):
+        changed_on = {
+            slice_id
+            for slice_id in before_slices.keys() & after_slices.keys()
+            if getattr(before_slices[slice_id].directive, field_name)
+            != getattr(after_slices[slice_id].directive, field_name)
+        }
+        if changed_on and all(
+            field_name in granted.get(slice_id, ()) for slice_id in changed_on
+        ):
+            located.add(field_name)
+    return frozenset(located)
+
+
+def candidate_correction_grants(
+    candidate_dag: TierDAG,
+    findings: tuple[Finding, ...],
+) -> tuple[CandidateCorrectionGrant, ...]:
+    """Return what one correction may change on each granted slice.
+
+    The grants come in the order the DAG lists its tiers and their slices,
+    not the topological order. A grant comes only from a deterministic
+    finding that the correction prompt for the same findings carries (see
+    :func:`render_candidate_correction_prompt`), so nothing grants that the
+    planner is not shown. Each (``category``, evidence ``kind``) of the grant
+    table grants its fields, and only when the evidence ``location`` equals
+    the one location form pinned for it, rendered from exactly one of the
+    plan's own tier and slice pairs; for a conflict between sibling slices
+    the form names one pair of slices of a tier, and both are granted. A
+    (category, kind) outside the table grants nothing, and so do a location
+    that more than one pair renders, a tier's own id and a location that the
+    plan's tier and slice ids make equal to a DAG-level root or begin with
+    one followed by a dot. Ids, excerpts and suggested actions grant nothing.
+    A slice's ``scope_paths`` are the ``targets`` of the findings that grant
+    that slice a scope field.
+    """
+
+    grants = _candidate_correction_position_grants(candidate_dag, findings)
+    return tuple(
+        CandidateCorrectionGrant(
+            tier_id=candidate_dag.tiers[tier_index].tier_id,
+            slice_id=candidate_dag.tiers[tier_index].slices[slice_index].id,
+            fields=fields,
+            scope_paths=scope_paths,
+        )
+        for (tier_index, slice_index), (fields, scope_paths) in grants.items()
+    )
+
+
+def _candidate_correction_finding(
+    finding_id: str, location: str, excerpt: str,
+) -> Finding:
+    return Finding(
+        id=finding_id,
+        severity="Critical",
+        category="candidate_correction",
+        evidence=(
+            Evidence(
+                kind="candidate_correction_delta",
+                location=location,
+                excerpt=excerpt,
+            ),
+        ),
+        suggested_action=(
+            "Change only the fields the supplied findings name, on the slices "
+            "they are located on; keep every tier and slice where it is."
+        ),
+        source="deterministic",
+    )
+
+
+def candidate_correction_guard(
+    *,
+    before: TierDAG,
+    after: TierDAG,
+    findings: tuple[Finding, ...],
+) -> tuple[Finding, ...]:
+    """Check one model-authored correction of a fixed candidate per slice.
+
+    ``before`` is the candidate the ``findings`` were raised on and ``after``
+    the corrected candidate. A tier or slice added, removed, moved or renamed
+    (a reorder is a move), or another tier attribute changed (``depends_on``,
+    ``smoke_bench_config``), is refused by one finding returned alone. Each
+    slice may change only the directive fields granted to it by
+    :func:`candidate_correction_grants` (every directive field is compared),
+    whose grants come only from the deterministic findings that the
+    correction prompt for the same findings carries; a slice with no grant
+    may not change at all. The union of a slice's ``files_in_scope`` and
+    ``creates_paths`` may gain only the ``targets`` of the findings that grant
+    that slice a scope field. One allowance, for a slice whose grant does not
+    include ``read_only_references``: if it gains any of those targets, it may
+    drop exactly all of its own read-only references to the targets it gains
+    or to a path under one of them, and nothing else; keeping them all is also
+    admitted. Returns one Critical finding per violation, or ``()`` when the
+    correction stays inside its grants.
+    """
+
+    def structure(dag: TierDAG) -> tuple[object, ...]:
+        # Every tier attribute apart from its slices, and the slice ids.
+        return tuple(
+            (
+                dataclasses.replace(tier, slices=()),
+                tuple(candidate_slice.id for candidate_slice in tier.slices),
+            )
+            for tier in dag.tiers
+        )
+
+    if structure(before) != structure(after):
+        return (
+            _candidate_correction_finding(
+                "candidate_correction_structure_changed",
+                "tier_dag",
+                "correction added, removed, moved or renamed a tier or slice, "
+                "or changed a tier attribute (depends_on, smoke_bench_config)",
+            ),
+        )
+    grants = _candidate_correction_position_grants(before, findings)
+    violations: list[Finding] = []
+    for tier_index, tier in enumerate(before.tiers):
+        for slice_index, before_slice in enumerate(tier.slices):
+            fields, scope_paths = grants.get(
+                (tier_index, slice_index), (frozenset(), frozenset())
+            )
+            before_directive = before_slice.directive
+            after_directive = after.tiers[tier_index].slices[
+                slice_index
+            ].directive
+            changed = sorted(
+                directive_field.name
+                for directive_field in dataclasses.fields(ImplementationDirective)
+                if getattr(before_directive, directive_field.name)
+                != getattr(after_directive, directive_field.name)
+            )
+            location = f"{tier.tier_id}.{before_slice.id}"
+            before_writes = {
+                *before_directive.files_in_scope,
+                *before_directive.creates_paths,
+            }
+            gained_named = (
+                {*after_directive.files_in_scope, *after_directive.creates_paths}
+                - before_writes
+            ) & scope_paths
+            unexpected = [name for name in changed if name not in fields]
+            if (
+                "read_only_references" in unexpected
+                and after_directive.read_only_references
+                == tuple(
+                    reference
+                    for reference in before_directive.read_only_references
+                    if not any(
+                        reference.path == path
+                        or reference.path.startswith(path.rstrip("/") + "/")
+                        for path in gained_named
+                    )
+                )
+            ):
+                # A slice that gains any of the targets of the findings that
+                # grant it a scope field may drop exactly all of its own
+                # read-only references to the targets it gains or to a path
+                # under one of them, which the gain would otherwise turn into
+                # references to files it edits.
+                unexpected.remove("read_only_references")
+            if unexpected:
+                violations.append(_candidate_correction_finding(
+                    f"candidate_correction_unrelated_delta__{before_slice.id}",
+                    location,
+                    f"correction changed fields {unexpected} of slice "
+                    f"{before_slice.id!r}; granted fields were "
+                    f"{sorted(fields)}",
+                ))
+            gained = sorted(
+                {*after_directive.files_in_scope, *after_directive.creates_paths}
+                - {
+                    *before_directive.files_in_scope,
+                    *before_directive.creates_paths,
+                }
+                - scope_paths
+            )
+            if gained:
+                violations.append(_candidate_correction_finding(
+                    f"candidate_correction_scope_gain__{before_slice.id}",
+                    location,
+                    f"correction gave slice {before_slice.id!r} write scope "
+                    f"{gained} outside the targets of the findings that grant "
+                    f"this slice a scope field; those targets were "
+                    f"{sorted(scope_paths)}",
+                ))
+    return tuple(violations)
+
+
+class CandidateCorrectionPrompt(NamedTuple):
+    """The planner repair prompt for one candidate and its findings."""
+
+    system: str
+    user: str
+    response_schema: dict[str, object]
+
+
+def render_candidate_correction_prompt(
+    spec: "Spec",
+    candidate_dag: TierDAG,
+    findings: tuple[Finding, ...],
+    *,
+    backend: object,
+    prompt_toolset: ToolSet | None = None,
+    policy: PlanPolicy | None = None,
+) -> CandidateCorrectionPrompt:
+    """Render the planner repair prompt for one candidate and its findings.
+
+    The routed planner system prompt for ``backend`` (and ``prompt_toolset``)
+    and a user message carrying the previous canonical candidate, the active
+    ``findings`` with their suggested actions, the policy's tier and absolute
+    slice caps and its planner guidance. The bytes equal the repair ``plan``
+    sends when its ``candidate_validator`` rejects the candidate of its first
+    planner call (as the validator received it, after any
+    ``candidate_transform``), with no earlier planner feedback, the same
+    spec, policy and prompt toolset, and no invocation tools. For findings of
+    the gates ``plan`` runs after the validator, ``plan``'s own repair can
+    differ in two ways that this prompt leaves out: a slice bound relative to
+    the first candidate to pass the candidate validator, where the policy's
+    ``cumulative_inflation_ratio`` is finite and that bound is lower than
+    ``max_total_slices`` or no ``max_total_slices`` is set (with the "Hard
+    plan bounds" heading and its closing sentence when the policy sets
+    neither ``max_total_slices`` nor ``max_total_tiers``), and, for a
+    plan-size finding, the required-compaction section. ``findings`` pass
+    through the filter of ``plan``'s own repair feedback: inactive findings
+    are dropped and of two findings with the same key the later is shown.
+    ``policy`` defaults as in ``plan``. Rendering invokes no backend or
+    model; it only reads the backend's name and features and the prompt
+    toolset's tool descriptors. A caller that submits the revised bytes does
+    so in a new invocation.
+    """
+
+    effective_policy = (
+        policy
+        if policy is not None
+        else (spec.plan_policy if spec.plan_policy is not None else _DEFAULT_POLICY)
+    )
+    active_findings, _ = _active_planner_feedback(tuple(findings), ())
+    return CandidateCorrectionPrompt(
+        system=_planner_system_prompt(backend, prompt_toolset=prompt_toolset),
+        user=_planner_user_message(
+            spec,
+            active_findings,
+            (),
+            previous_dag=candidate_dag,
+            slice_cap=_effective_slice_cap(effective_policy, None),
+            tier_cap=effective_policy.max_total_tiers,
+            planner_guidance=effective_policy.planner_guidance,
+        ),
+        response_schema=_tier_dag_response_schema(),
+    )
 
 
 def _stamp_inflation_if_any(
@@ -2044,10 +2644,32 @@ def _stage_candidate_validation(
     corpus: "Corpus",
     round_index: int,
     terminal: bool,
+    fixed_candidate: bool,
+    repairs_used: int,
+    repair_allowance: int,
     artifact_ref: ContentHash | None = None,
 ) -> "Spec":
-    """Persist one deterministic pre-review candidate-validation verdict."""
+    """Persist one deterministic pre-review candidate-validation verdict.
 
+    The reasoning of a terminal verdict says why no correction follows: a
+    fixed candidate permits none, the allowance is zero, or ``repairs_used``
+    of ``repair_allowance`` corrections were used.
+    """
+
+    if not terminal:
+        disposition = "one bounded Planner-only correction was authorized."
+    elif fixed_candidate:
+        disposition = (
+            "a fixed candidate permits no correction; revised bytes require "
+            "a new invocation."
+        )
+    elif repair_allowance == 0:
+        disposition = "no correction is allowed (allowance 0)."
+    else:
+        disposition = (
+            f"{repairs_used} of {repair_allowance} bounded correction(s) "
+            "used; none remains."
+        )
     if artifact_ref is None:
         if candidate_dag is None:
             raise ValueError(
@@ -2070,12 +2692,7 @@ def _stage_candidate_validation(
         reasoning=(
             f"Deterministic pre-review validation found {len(findings)} "
             f"blocking candidate contract defect(s) in planner round "
-            f"{round_index}; "
-            + (
-                "the bounded correction allowance is exhausted."
-                if terminal
-                else "one bounded Planner-only correction was authorized."
-            )
+            f"{round_index}; {disposition}"
         ),
         coverage=ReviewCoverage(
             complete=True,
@@ -2630,6 +3247,9 @@ def plan(
             corpus=corpus,
             round_index=round_index,
             terminal=terminal,
+            fixed_candidate=fixed_candidate,
+            repairs_used=candidate_validation_repairs_used,
+            repair_allowance=max_candidate_validation_repairs,
             artifact_ref=artifact_ref,
         )
         last_critic = last_critic + findings
@@ -3923,4 +4543,13 @@ def plan(
     )
 
 
-__all__ = ["RequirementRefRepair", "markup_only_requirement_repair", "plan"]
+__all__ = [
+    "CandidateCorrectionGrant",
+    "CandidateCorrectionPrompt",
+    "RequirementRefRepair",
+    "candidate_correction_grants",
+    "candidate_correction_guard",
+    "markup_only_requirement_repair",
+    "plan",
+    "render_candidate_correction_prompt",
+]

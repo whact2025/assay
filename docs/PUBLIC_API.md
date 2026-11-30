@@ -199,7 +199,110 @@ an already typed DAG. Fixed-candidate mode invokes no Planner, accepts no
 Planner tools or repair attempts, and always routes one Critic and one Judge.
 Any non-pass requires a new invocation and leaves `outcome.spec.tier_dag`
 unchanged; it never installs the rejected candidate. A prior executable DAG,
-if supplied by a programmatic caller, remains the base Spec's DAG.
+if supplied by a programmatic caller, remains the base Spec's DAG. The
+reasoning of a terminal deterministic `candidate_validation` rejection says
+that a fixed candidate permits no correction, that the allowance is 0, or how
+many of the allowed corrections were used; a rejection that is followed by a
+correction says "one bounded Planner-only correction was authorized."
+
+For a caller that corrects a rejected candidate outside `plan`:
+
+- `render_candidate_correction_prompt(spec, candidate_dag, findings, *,
+  backend, prompt_toolset=None, policy=None) -> CandidateCorrectionPrompt`
+  returns `(system, user, response_schema)`: the planner repair prompt
+  (routed planner system prompt, previous canonical candidate, active
+  findings with their suggested actions, tier and absolute slice caps and
+  planner guidance). `policy` defaults as in `plan`. It invokes no backend or
+  model; it only reads the backend's name and features and the prompt
+  toolset's tool descriptors. The bytes equal the repair `plan` sends when its
+  `candidate_validator` rejects the candidate of its first planner call (as
+  the validator received it, after any `candidate_transform`), with no earlier
+  planner feedback, the same spec, policy and prompt toolset, and no
+  invocation tools. For findings of the gates `plan` runs after the validator,
+  `plan`'s own repair can differ in two ways that the rendered prompt leaves
+  out: a slice bound relative to the first candidate to pass the candidate
+  validator, where the policy's `cumulative_inflation_ratio` is finite and
+  that bound is lower than `max_total_slices` or no `max_total_slices` is set
+  (with the "Hard plan bounds" heading and its closing sentence when the
+  policy sets neither `max_total_slices` nor `max_total_tiers`), and, for a
+  plan-size finding, a "Required bounded compaction repair" section.
+
+  The findings pass through the filter of `plan`'s own repair feedback. It
+  drops suppressed findings and findings whose disposition is not
+  `confirmed`, `suspected` or `unfixable`, and keeps one finding per key, the
+  later one. Two findings have the same key when their criterion, their
+  category, the set of their evidence entries and their requested action
+  agree. An evidence entry counts by its source (every source that begins with
+  `prior:` counts as one), its kind, and its location compared lowercased and
+  trimmed, with `chars:N-M` spans ignored. The requested action is the
+  proposal's action if there is one, else the suggested action, lowercased
+  with whitespace collapsed. A caller that needs each finding shown, and so
+  able to grant, makes one of these differ beyond that normalization.
+- `candidate_correction_grants(candidate_dag, findings) ->
+  tuple[CandidateCorrectionGrant, ...]` returns one frozen
+  `CandidateCorrectionGrant(tier_id, slice_id, fields, scope_paths)` per
+  granted slice, in the order the DAG lists its tiers and their slices (not
+  the topological order). Only the deterministic findings that the correction
+  prompt for the same findings carries grant, so nothing grants that the
+  planner is not shown. Each (category, evidence kind) of the table below
+  grants its fields, and only when the evidence location equals the location
+  form pinned for it, rendered from exactly one of the DAG's own (tier, slice)
+  pairs. For a conflict between sibling slices the form names one pair of
+  slices of a tier, and both are granted. A (category, kind) outside the table
+  grants nothing, and so do a location that more than one pair renders, a
+  tier's own id, a location that a planner's tier and slice ids make equal to
+  a DAG-level root (`tier_dag`, `spec`, `reconcile`, `project_context`,
+  `plan`) or begin with one followed by a dot, and ids, excerpts, suggested
+  actions and other text. The paths a slice's scope may gain (`scope_paths`)
+  are the targets of the findings that grant that slice a scope field.
+- `candidate_correction_guard(*, before, after, findings) ->
+  tuple[Finding, ...]` returns `()` when the corrected DAG is admitted, else
+  one Critical `candidate_correction` finding per violation:
+  - a tier or slice added, removed, moved or renamed (a reorder is a move), or
+    another tier attribute changed (`depends_on`, `smoke_bench_config`)
+    (`candidate_correction_structure_changed`, returned alone);
+  - a change of a directive field outside the slice's grant, every field
+    compared, or any change of a slice without a grant
+    (`candidate_correction_unrelated_delta__<slice>`);
+  - a write scope (`files_in_scope` and `creates_paths` together) that gained
+    a path outside the targets of the findings that grant that slice a scope
+    field (`candidate_correction_scope_gain__<slice>`).
+
+  One allowance, for a slice whose grant does not include
+  `read_only_references`: if it gains any of those targets, it may drop
+  exactly all of its own read-only references to the targets it gains or to a
+  path under one of them, and nothing else. Keeping them all is also admitted.
+
+The table of grants, keyed by finding `category` and evidence `kind`; a
+(category, kind) that it does not list grants nothing. In a location form,
+`<tier>` and `<slice>` stand for a tier id and a slice id; `<i>`, `<j>` and
+`<k>` for the positions, from 0, of a tier as the DAG lists it, of a slice in
+its tier and of a requirement reference in its slice; and `<scope field>` for
+`files_in_scope` or `creates_paths`.
+
+| Category | Evidence kind | Fields granted | Location form |
+| --- | --- | --- | --- |
+| `scope_omits_referenced_path` | `intent_text_scan` | `blast_radius`, `files_in_scope`, `intent` | `<tier>.<slice>.intent` |
+| `read_only_source_invalid` | `source_reference_validation` | `intent`, `read_only_references` | `<tier>.<slice>.read_only_references` |
+| `phantom_reference` | `filesystem_check` | `creates_paths`, `files_in_scope` | `<tier>.<slice>.files_in_scope` |
+| `scope_escape` | `path_containment` | `creates_paths`, `files_in_scope` | `<tier>.<slice>.<scope field>` |
+| `overwrite_collision` | `filesystem_check` | `creates_paths`, `files_in_scope` | `<tier>.<slice>.creates_paths` |
+| `phantom_anchor` | `filesystem_check` | `creates_paths` | `<tier>.<slice>.creates_paths` |
+| `creates_path_not_file` | `plan_structure` | `creates_paths` | `<tier>.<slice>.creates_paths` |
+| `slice_identity_mismatch` | `plan_structure` | `slice_id` | `<tier>.<slice>.directive.slice_id` |
+| `blast_radius` | `directive_path` | `creates_paths`, `files_in_scope` | `tier_dag[<tier>].slices[<slice>]` |
+| `blast_radius` | `scope_size` | `blast_radius`, `creates_paths`, `files_in_scope` | `tier_dag[<tier>].slices[<slice>]` |
+| `creates_declaration` | `intent_excerpt` | `creates_paths`, `intent` | `tier_dag[<tier>].slices[<slice>].directive.intent` |
+| `deletion` | `intent_excerpt` | `intent` | `tier_dag[<tier>].slices[<slice>].directive.intent` |
+| `phantom_symbol` | `intent_symbol` | `intent` | `tier_dag[<tier>].slices[<slice>].directive.intent` |
+| `ungrounded_citation` | `intent_cite` | `intent` | `tier_dag[<tier>].slices[<slice>].directive.intent` |
+| `verify_mode` | `directive_field` | `verify_mode` | `tier_dag[<tier>].slices[<slice>].directive.verify_mode` |
+| `other` | `missing_requirement_ref` | `requirement_refs` | `tiers[<i>].slices[<j>].directive.requirement_refs` |
+| `other` | `non_root_requirement_ref` | `requirement_refs` | `tiers[<i>].slices[<j>].directive.requirement_refs[<k>]` |
+| `other` | `empty_plan_scope` | `creates_paths`, `files_in_scope` | `<tier>:<slice>` |
+| `other` | `parallel_conflict` | `creates_paths`, `files_in_scope` | `<tier>:<slice>\|<slice>` |
+
+The revised DAG is then reviewed by a new fixed-candidate `plan` invocation.
 
 The planner parser validates the optional `read_only_references` array as closed typed
 `ReadOnlySourceReference` records: stable ID, normalized relative POSIX path,

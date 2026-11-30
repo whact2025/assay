@@ -59,6 +59,7 @@ from assay.primitives.plan import (
     _active_finding_frontier,
     _active_planner_feedback,
     _canonicalize_scope_path,
+    _candidate_repair_allowed_fields,
     _candidate_repair_changed_fields,
     _candidate_repair_delta_finding,
     _compute_weighted_severity,
@@ -6098,3 +6099,1771 @@ def test_noncallable_context_provider_rejects_before_planner_transport(tmp_path)
             candidate_context_provider={"read_only_sources": "not a callback"},
         )
     assert planner.invocations == critic.invocations == []
+
+
+# ----------------------------------------------------------------------
+# Per-slice correction guard, correction prompt and verdict wording
+# ----------------------------------------------------------------------
+
+
+def _correction_payload() -> dict:
+    def directive(slice_id, intent, files, creates=(), refs=()):
+        return {
+            "slice_id": slice_id,
+            "intent": intent,
+            "requirement_refs": ["do the thing"],
+            "read_only_references": [dict(ref) for ref in refs],
+            "files_in_scope": list(files),
+            "creates_paths": list(creates),
+            "verify_mode": "tests",
+            "blast_radius": {"max_files": 2, "languages": []},
+        }
+
+    settings_ref = {
+        "reference_id": "ref-settings",
+        "path": "pkg/settings.py",
+        "sha256": "sha256:" + "b" * 64,
+        "start_line": 1,
+        "end_line": 9,
+    }
+    return {"tiers": [
+        {"tier_id": "t0", "depends_on": [], "slices": [
+            {"id": "s0", "directive": directive(
+                "s0", "Add the store.", ["pkg/store.py"], ["pkg/cache.py"],
+            )},
+            {"id": "s1", "directive": directive(
+                "s1",
+                "Read options as ref-settings shows; pkg/engine.py calls it.",
+                ["pkg/settings.py"],
+                refs=(settings_ref,),
+            )},
+        ]},
+        {"tier_id": "t1", "depends_on": ["t0"], "slices": [
+            {"id": "s2", "directive": directive(
+                "s2", "Wire the store in.", ["pkg/engine.py"],
+            )},
+        ]},
+    ]}
+
+
+def _correction_dag(edit=None) -> TierDAG:
+    payload = _correction_payload()
+    if edit is not None:
+        edit(payload)
+    dag = _parse_tier_dag(payload)
+    assert dag is not None
+    return dag
+
+
+def _directive_of(payload: dict, tier: int, index: int) -> dict:
+    return payload["tiers"][tier]["slices"][index]["directive"]
+
+
+def _scope_finding(
+    location: str = "t0.s1.intent",
+    *,
+    path: str = "pkg/engine.py",
+    targets: tuple[str, ...] = ("pkg/engine.py",),
+    source: str = "deterministic",
+) -> Finding:
+    return Finding(
+        id=f"scope_omits_referenced_path__s1__{path}",
+        severity="Critical",
+        category="scope_omits_referenced_path",
+        evidence=(Evidence(
+            kind="intent_text_scan",
+            location=location,
+            excerpt=f"intent references '{path}' but files_in_scope omits it",
+        ),),
+        suggested_action=(
+            f"remove '{path}' from the intent, or add it to files_in_scope"
+        ),
+        source=source,
+        targets=targets,
+    )
+
+
+def _reference_finding(reference_id: str = "ref-settings") -> Finding:
+    return Finding(
+        id=f"read_only_source_invalid__s1__{reference_id}",
+        severity="High",
+        category="read_only_source_invalid",
+        evidence=(Evidence(
+            kind="source_reference_validation",
+            location="t0.s1.read_only_references",
+            excerpt=(
+                f"{reference_id} pkg/settings.py overlaps the slice write "
+                "scope; requirement_refs files_in_scope verify_mode"
+            ),
+        ),),
+        suggested_action="drop the reference or the edit",
+        source="deterministic",
+    )
+
+
+def _guard(after: TierDAG, findings) -> tuple[Finding, ...]:
+    from assay.primitives.plan import candidate_correction_guard
+
+    return candidate_correction_guard(
+        before=_correction_dag(), after=after, findings=tuple(findings),
+    )
+
+
+def test_correction_guard_admits_either_suggested_scope_fix():
+    def drop_token(payload):
+        _directive_of(payload, 0, 1)["intent"] = (
+            "Read options as ref-settings shows."
+        )
+
+    def widen(payload):
+        directive = _directive_of(payload, 0, 1)
+        directive["files_in_scope"].append("pkg/engine.py")
+        directive["blast_radius"]["max_files"] = 3
+
+    assert _guard(_correction_dag(drop_token), (_scope_finding(),)) == ()
+    assert _guard(_correction_dag(widen), (_scope_finding(),)) == ()
+    assert _guard(_correction_dag(), (_scope_finding(),)) == ()
+
+
+@pytest.mark.parametrize("bucket", ["files_in_scope", "creates_paths"])
+def test_correction_guard_rejects_widening_to_an_unnamed_path(bucket):
+    def widen(payload):
+        _directive_of(payload, 0, 1)[bucket].append("pkg/other.py")
+
+    findings = {
+        f.id: f for f in _guard(_correction_dag(widen), (_scope_finding(),))
+    }
+
+    # The scope finding grants files_in_scope only; creates_paths is also an
+    # unrelated field.
+    assert set(findings) == {"candidate_correction_scope_gain__s1"} | (
+        {"candidate_correction_unrelated_delta__s1"}
+        if bucket == "creates_paths" else set()
+    )
+    gain = findings["candidate_correction_scope_gain__s1"]
+    assert gain.severity == "Critical"
+    assert gain.evidence[0].location == "t0.s1"
+    assert "pkg/other.py" in gain.evidence[0].excerpt
+
+
+def test_correction_guard_takes_paths_from_targets_not_planner_text():
+    def widen(payload):
+        _directive_of(payload, 0, 1)["files_in_scope"].append("pkg/engine.py")
+
+    # The id and the excerpt name the path; only the typed targets grant it.
+    untargeted = _scope_finding(targets=())
+    findings = _guard(_correction_dag(widen), (untargeted,))
+    assert [f.id for f in findings] == ["candidate_correction_scope_gain__s1"]
+
+
+@pytest.mark.parametrize("inactive", [
+    {"suppressed": True},
+    {"disposition": "dismissed"},
+    {"disposition": "addressed"},
+])
+def test_correction_grants_nothing_for_an_inactive_finding(inactive):
+    from assay.primitives.plan import (
+        candidate_correction_grants,
+        render_candidate_correction_prompt,
+    )
+
+    def fix(payload):
+        directive = _directive_of(payload, 0, 1)
+        directive["intent"] = "Read options; changed."
+        directive["files_in_scope"].append("pkg/engine.py")
+
+    finding = dataclasses.replace(_scope_finding(), **inactive)
+
+    # The prompt never shows it, so it grants nothing.
+    assert finding.id not in render_candidate_correction_prompt(
+        _make_spec(), _correction_dag(), (finding,), backend=object(),
+    ).user
+    assert candidate_correction_grants(_correction_dag(), (finding,)) == ()
+    assert [f.id for f in _guard(_correction_dag(fix), (finding,))] == [
+        "candidate_correction_unrelated_delta__s1",
+        "candidate_correction_scope_gain__s1",
+    ]
+
+
+@pytest.mark.parametrize("disposition", ["confirmed", "suspected", "unfixable"])
+def test_correction_grants_from_an_active_finding(disposition):
+    from assay.primitives.plan import (
+        CandidateCorrectionGrant,
+        candidate_correction_grants,
+    )
+
+    def fix(payload):
+        directive = _directive_of(payload, 0, 1)
+        directive["intent"] = "Read options; changed."
+        directive["files_in_scope"].append("pkg/engine.py")
+
+    finding = dataclasses.replace(_scope_finding(), disposition=disposition)
+
+    assert candidate_correction_grants(_correction_dag(), (finding,)) == (
+        CandidateCorrectionGrant(
+            tier_id="t0",
+            slice_id="s1",
+            fields=frozenset({"intent", "files_in_scope", "blast_radius"}),
+            scope_paths=frozenset({"pkg/engine.py"}),
+        ),
+    )
+    assert _guard(_correction_dag(fix), (finding,)) == ()
+
+
+def test_correction_grants_nothing_from_an_earlier_finding_a_later_one_shadows():
+    from assay.primitives.plan import render_candidate_correction_prompt
+
+    # Same agreement key, other targets: the prompt shows only the later one.
+    earlier = dataclasses.replace(
+        _scope_finding(targets=("pkg/other.py",)), id="scope_shadowed_earlier",
+    )
+    later = _scope_finding()
+
+    def gain_other(payload):
+        _directive_of(payload, 0, 1)["files_in_scope"].append("pkg/other.py")
+
+    user = render_candidate_correction_prompt(
+        _make_spec(), _correction_dag(), (earlier, later), backend=object(),
+    ).user
+    assert later.id in user
+    assert earlier.id not in user and "pkg/other.py" not in user
+    # The shadowed finding is not in the prompt, so its target is not granted.
+    assert [
+        f.id for f in _guard(_correction_dag(gain_other), (earlier, later))
+    ] == ["candidate_correction_scope_gain__s1"]
+
+
+def _case_twin_payload() -> dict:
+    # A third tier-0 slice whose id differs from s1 only by case.
+    payload = _correction_payload()
+    twin = copy.deepcopy(payload["tiers"][0]["slices"][1])
+    twin["id"] = "S1"
+    twin["directive"].update(
+        slice_id="S1",
+        intent="Upper twin; pkg/engine.py calls it.",
+        files_in_scope=["pkg/upper.py"],
+        read_only_references=[],
+    )
+    payload["tiers"][0]["slices"].append(twin)
+    return payload
+
+
+def _case_twin_dag(edit=None) -> TierDAG:
+    payload = _case_twin_payload()
+    if edit is not None:
+        edit(payload)
+    dag = _parse_tier_dag(payload)
+    assert dag is not None
+    return dag
+
+
+def test_correction_grants_nothing_on_a_case_twin_slice_the_prompt_hides():
+    from assay.primitives.plan import (
+        candidate_correction_grants,
+        candidate_correction_guard,
+        render_candidate_correction_prompt,
+    )
+
+    # The agreement key lowercases the location, so the later finding on s1
+    # shadows the earlier one on S1; the prompt never names S1.
+    earlier = dataclasses.replace(
+        _scope_finding(location="t0.S1.intent", targets=("pkg/hidden.py",)),
+        id="scope_on_upper_twin",
+    )
+    later = _scope_finding(location="t0.s1.intent")
+    findings = (earlier, later)
+    user = render_candidate_correction_prompt(
+        _make_spec(), _case_twin_dag(), findings, backend=object(),
+    ).user
+    assert later.id in user and earlier.id not in user
+
+    assert [
+        (g.slice_id, g.scope_paths)
+        for g in candidate_correction_grants(_case_twin_dag(), findings)
+    ] == [("s1", frozenset({"pkg/engine.py"}))]
+
+    def edit_twin(payload):
+        directive = _directive_of(payload, 0, 2)
+        directive["intent"] = "Rewritten upper twin."
+        directive["files_in_scope"].append("pkg/hidden.py")
+
+    assert [
+        f.id for f in candidate_correction_guard(
+            before=_case_twin_dag(), after=_case_twin_dag(edit_twin),
+            findings=findings,
+        )
+    ] == [
+        "candidate_correction_unrelated_delta__S1",
+        "candidate_correction_scope_gain__S1",
+    ]
+
+
+def test_correction_grants_from_two_findings_that_differ_in_the_action():
+    from assay.primitives.plan import render_candidate_correction_prompt
+
+    earlier = dataclasses.replace(
+        _scope_finding(targets=("pkg/other.py",)),
+        id="scope_other_action",
+        suggested_action="add 'pkg/other.py' to files_in_scope",
+    )
+    later = _scope_finding()
+
+    def gain_both(payload):
+        _directive_of(payload, 0, 1)["files_in_scope"].extend(
+            ["pkg/other.py", "pkg/engine.py"]
+        )
+
+    user = render_candidate_correction_prompt(
+        _make_spec(), _correction_dag(), (earlier, later), backend=object(),
+    ).user
+    assert earlier.id in user and later.id in user
+    assert _guard(_correction_dag(gain_both), (earlier, later)) == ()
+
+
+def test_correction_grants_come_from_exactly_the_findings_the_prompt_shows():
+    from assay.primitives.plan import (
+        candidate_correction_grants,
+        render_candidate_correction_prompt,
+    )
+
+    def scope(finding_id, location, target, **changes):
+        return dataclasses.replace(
+            _scope_finding(location=location, targets=(target,)),
+            id=finding_id, **changes,
+        )
+
+    findings = (
+        scope("mix_shadowed", "t0.s1.intent", "pkg/m_shadowed.py"),
+        scope("mix_case_twin", "t0.S1.intent", "pkg/m_twin.py"),
+        scope("mix_inactive", "t0.s0.intent", "pkg/m_inactive.py",
+              disposition="dismissed"),
+        scope("mix_suppressed", "t1.s2.intent", "pkg/m_suppressed.py",
+              suppressed=True),
+        scope("mix_own_action", "t0.s1.intent", "pkg/m_action.py",
+              suggested_action="add 'pkg/m_action.py' to files_in_scope"),
+        scope("mix_shown_twin", "t0.s1.intent", "pkg/m_shown.py"),
+        scope("mix_other_slice", "t1.s2.intent", "pkg/m_other.py"),
+    )
+    user = render_candidate_correction_prompt(
+        _make_spec(), _case_twin_dag(), findings, backend=object(),
+    ).user
+    shown = {f.id for f in findings if f.id in user}
+    granted_paths = set().union(*(
+        g.scope_paths
+        for g in candidate_correction_grants(_case_twin_dag(), findings)
+    ))
+    granted = {f.id for f in findings if set(f.targets) <= granted_paths}
+
+    assert shown == {"mix_own_action", "mix_shown_twin", "mix_other_slice"}
+    assert granted == shown
+
+
+def test_correction_guard_rejects_a_change_to_an_unnamed_slice():
+    def touch_other_slices(payload):
+        _directive_of(payload, 0, 1)["intent"] = "Read options as ref-settings shows."
+        _directive_of(payload, 0, 0)["intent"] = "Add the store and more."
+        _directive_of(payload, 1, 0)["verify_mode"] = "build_only"
+
+    findings = _guard(_correction_dag(touch_other_slices), (_scope_finding(),))
+
+    assert [f.id for f in findings] == [
+        "candidate_correction_unrelated_delta__s0",
+        "candidate_correction_unrelated_delta__s2",
+    ]
+    assert "intent" in findings[0].evidence[0].excerpt
+    assert "verify_mode" in findings[1].evidence[0].excerpt
+
+
+def test_correction_guard_rejects_an_unnamed_field_of_a_named_slice():
+    def edit(payload):
+        _directive_of(payload, 0, 1)["verify_mode"] = "skip"
+
+    findings = _guard(_correction_dag(edit), (_scope_finding(),))
+    assert [f.id for f in findings] == ["candidate_correction_unrelated_delta__s1"]
+
+
+def _drop_slice(payload):
+    payload["tiers"][0]["slices"].pop(0)
+
+
+def _add_slice(payload):
+    extra = copy.deepcopy(payload["tiers"][1]["slices"][0])
+    extra["id"] = extra["directive"]["slice_id"] = "s3"
+    payload["tiers"][1]["slices"].append(extra)
+
+
+def _move_slice(payload):
+    payload["tiers"][1]["slices"].append(payload["tiers"][0]["slices"].pop(1))
+
+
+def _reorder_slices(payload):
+    payload["tiers"][0]["slices"].reverse()
+
+
+def _add_tier(payload):
+    payload["tiers"].append(
+        {"tier_id": "t2", "depends_on": ["t1"], "slices": []}
+    )
+
+
+def _drop_tier(payload):
+    payload["tiers"].pop()
+
+
+def _rename_tier(payload):
+    payload["tiers"][1]["tier_id"] = "t9"
+
+
+def _rewire_tier(payload):
+    payload["tiers"][1]["depends_on"] = []
+
+
+def _rename_slice(payload):
+    payload["tiers"][0]["slices"][1]["id"] = "s1b"
+
+
+@pytest.mark.parametrize("edit", [
+    _drop_slice, _add_slice, _move_slice, _reorder_slices, _add_tier,
+    _drop_tier, _rename_tier, _rewire_tier, _rename_slice,
+])
+def test_correction_guard_rejects_any_structure_change(edit):
+    findings = _guard(
+        _correction_dag(edit), (_scope_finding(), _reference_finding()),
+    )
+
+    assert [f.id for f in findings] == ["candidate_correction_structure_changed"]
+    assert findings[0].evidence[0].location == "tier_dag"
+
+
+def test_correction_guard_grants_nothing_keyed_on_planner_text():
+    # A reference id spelled like a directive field must not grant that field.
+    finding = _reference_finding("requirement_refs")
+
+    def edit(payload):
+        _directive_of(payload, 0, 1)["requirement_refs"] = ["the thing"]
+
+    findings = _guard(_correction_dag(edit), (finding,))
+    assert [f.id for f in findings] == ["candidate_correction_unrelated_delta__s1"]
+    assert "requirement_refs" in findings[0].evidence[0].excerpt
+
+
+def test_correction_guard_lets_a_widened_slice_drop_only_its_reference_to_that_path():
+    from assay.primitives.plan import candidate_correction_guard
+
+    engine_ref = {
+        "reference_id": "ref-engine",
+        "path": "pkg/engine.py",
+        "sha256": "sha256:" + "c" * 64,
+        "start_line": 2,
+        "end_line": 4,
+    }
+
+    def cite_engine(payload):
+        _directive_of(payload, 0, 1)["read_only_references"].append(engine_ref)
+
+    before = _correction_dag(cite_engine)
+
+    def widen(drop_ids):
+        def edit(payload):
+            cite_engine(payload)
+            directive = _directive_of(payload, 0, 1)
+            directive["files_in_scope"].append("pkg/engine.py")
+            directive["read_only_references"] = [
+                ref for ref in directive["read_only_references"]
+                if ref["reference_id"] not in drop_ids
+            ]
+        return _correction_dag(edit)
+
+    def check(after):
+        return [f.id for f in candidate_correction_guard(
+            before=before, after=after, findings=(_scope_finding(),),
+        )]
+
+    # Widening to the named path makes the slice's own reference to it an
+    # overlap; dropping exactly that reference is part of the widening.
+    assert check(widen({"ref-engine"})) == []
+    assert check(widen({"ref-engine", "ref-settings"})) == [
+        "candidate_correction_unrelated_delta__s1",
+    ]
+    assert check(widen(set())) == []
+
+
+@pytest.mark.parametrize(("named", "admitted"), [
+    ("pkg/sub", True),
+    ("pkg/sub/", True),
+    # A sibling prefix of the directory does not contain the referenced file.
+    ("pkg/su", False),
+])
+def test_correction_guard_lets_a_slice_gaining_a_directory_drop_its_reference_under_it(
+    named, admitted,
+):
+    from assay.primitives.plan import candidate_correction_guard
+
+    util_ref = {
+        "reference_id": "ref-util",
+        "path": "pkg/sub/util.py",
+        "sha256": "sha256:" + "e" * 64,
+        "start_line": 3,
+        "end_line": 7,
+    }
+
+    def cite_util(payload):
+        _directive_of(payload, 0, 1)["read_only_references"].append(util_ref)
+
+    before = _correction_dag(cite_util)
+    finding = _scope_finding(path=named, targets=(named,))
+
+    def widen(drop_ids):
+        def edit(payload):
+            cite_util(payload)
+            directive = _directive_of(payload, 0, 1)
+            directive["files_in_scope"].append(named)
+            directive["read_only_references"] = [
+                ref for ref in directive["read_only_references"]
+                if ref["reference_id"] not in drop_ids
+            ]
+        return _correction_dag(edit)
+
+    def check(after):
+        return [f.id for f in candidate_correction_guard(
+            before=before, after=after, findings=(finding,),
+        )]
+
+    refused = ["candidate_correction_unrelated_delta__s1"]
+    assert check(widen({"ref-util"})) == ([] if admitted else refused)
+    # Keeping the reference is no change; dropping an unrelated one is refused.
+    assert check(widen(set())) == []
+    assert check(widen({"ref-settings"})) == refused
+    assert check(widen({"ref-util", "ref-settings"})) == refused
+
+
+def test_correction_guard_lets_an_overlap_fix_drop_the_reference_and_its_id():
+    def drop_reference(payload):
+        directive = _directive_of(payload, 0, 1)
+        directive["read_only_references"] = []
+        directive["intent"] = "Read options; pkg/engine.py calls it."
+
+    assert _guard(_correction_dag(drop_reference), (_reference_finding(),)) == ()
+
+
+def test_correction_guard_admits_any_reference_change_under_a_reference_grant():
+    from assay.primitives.plan import candidate_correction_guard
+
+    engine_ref = {
+        "reference_id": "ref-engine",
+        "path": "pkg/engine.py",
+        "sha256": "sha256:" + "c" * 64,
+        "start_line": 2,
+        "end_line": 4,
+    }
+
+    def cite_engine(payload):
+        _directive_of(payload, 0, 1)["read_only_references"].append(engine_ref)
+
+    def widen_keep_engine(payload):
+        cite_engine(payload)
+        directive = _directive_of(payload, 0, 1)
+        directive["files_in_scope"].append("pkg/engine.py")
+        directive["read_only_references"] = [engine_ref]
+
+    def check(findings):
+        return [f.id for f in candidate_correction_guard(
+            before=_correction_dag(cite_engine),
+            after=_correction_dag(widen_keep_engine),
+            findings=findings,
+        )]
+
+    # The allowance applies to a slice whose grant lacks read_only_references;
+    # a slice that holds that grant may change its references freely.
+    assert check((_scope_finding(),)) == [
+        "candidate_correction_unrelated_delta__s1",
+    ]
+    assert check((_scope_finding(), _reference_finding())) == []
+
+
+def test_correction_grants_come_in_the_order_the_dag_lists_its_tiers():
+    from assay.primitives.plan import candidate_correction_grants
+
+    def list_later_tier_first(payload):
+        payload["tiers"].reverse()
+
+    dag = _correction_dag(list_later_tier_first)
+    findings = (
+        _scope_finding("t0.s1.intent"),
+        _scope_finding("t0.s0.intent"),
+        _scope_finding("t1.s2.intent"),
+    )
+
+    # t1 depends on t0 but is listed first: grants follow the listing.
+    assert [tier.tier_id for tier in dag.tiers] == ["t1", "t0"]
+    assert [
+        grant.slice_id for grant in candidate_correction_grants(dag, findings)
+    ] == ["s2", "s0", "s1"]
+
+
+@pytest.mark.parametrize("finding", [
+    _scope_finding(source="llm"),
+    _scope_finding(location="t0.s9.intent"),
+    _scope_finding(location="t0.s1.intent.extra"),
+    dataclasses.replace(_scope_finding(), category="scope_omits_referenced"),
+    Finding(
+        id="read_only_source_invalid",
+        severity="High",
+        category="read_only_source_invalid",
+        evidence=(Evidence(
+            kind="source_reference_validation",
+            location="tier_dag.read_only_references",
+            excerpt="t0.s1 pkg/settings.py",
+        ),),
+        suggested_action="fix it",
+        source="deterministic",
+    ),
+], ids=["model_finding", "unknown_slice", "unknown_location", "unknown_category",
+        "dag_level"])
+def test_correction_guard_fails_closed_for_unlocated_or_unknown_findings(finding):
+    from assay.primitives.plan import candidate_correction_grants
+
+    def edit(payload):
+        _directive_of(payload, 0, 1)["intent"] = "Read options as ref-settings shows."
+
+    assert candidate_correction_grants(_correction_dag(), (finding,)) == ()
+    findings = _guard(_correction_dag(edit), (finding,))
+    assert [f.id for f in findings] == ["candidate_correction_unrelated_delta__s1"]
+
+
+@pytest.mark.parametrize("slice_index", [0, 1], ids=["unnamed_slice", "named_slice"])
+def test_correction_guard_compares_every_directive_field(slice_index):
+    from assay.types.dag import MutationRegion
+
+    before = _correction_dag()
+    tier = before.tiers[0]
+    target = tier.slices[slice_index]
+    regioned = dataclasses.replace(target, directive=dataclasses.replace(
+        target.directive,
+        mutation_regions=(MutationRegion(file=target.directive.files_in_scope[0]),),
+    ))
+    slices = list(tier.slices)
+    slices[slice_index] = regioned
+    after = dataclasses.replace(before, tiers=(
+        dataclasses.replace(tier, slices=tuple(slices)), *before.tiers[1:],
+    ))
+
+    findings = _guard(after, (_scope_finding(),))
+    assert [f.id for f in findings] == [
+        f"candidate_correction_unrelated_delta__{target.id}"
+    ]
+    assert "mutation_regions" in findings[0].evidence[0].excerpt
+
+
+def test_correction_guard_rejects_a_tier_bench_change():
+    from assay.types.bench import BenchConfig
+
+    before = _correction_dag()
+    after = dataclasses.replace(before, tiers=(
+        before.tiers[0],
+        dataclasses.replace(
+            before.tiers[1],
+            smoke_bench_config=BenchConfig(bench_id="bench", runner="runner"),
+        ),
+    ))
+
+    findings = _guard(after, (_scope_finding(), _reference_finding()))
+    assert [f.id for f in findings] == ["candidate_correction_structure_changed"]
+    assert "smoke_bench_config" in findings[0].evidence[0].excerpt
+
+
+_REFERENCE_KEY = ("read_only_source_invalid", "source_reference_validation")
+_SCOPE_KEY = ("scope_omits_referenced_path", "intent_text_scan")
+
+
+@pytest.mark.parametrize(("tier_id", "slice_id", "key", "location"), [
+    ("tier_dag", "read_only_references", _REFERENCE_KEY,
+     "tier_dag.read_only_references"),
+    ("project_context", "runners", _REFERENCE_KEY, "project_context.runners"),
+    ("spec", "constraints", _REFERENCE_KEY, "spec.constraints.intent"),
+    # The pinned form rendered from the planner's ids spells each location
+    # below, so only the DAG-level root rule refuses it.
+    ("spec", "constraints", _SCOPE_KEY, "spec.constraints.intent"),
+    ("tier_dag", "x", _REFERENCE_KEY, "tier_dag.x.read_only_references"),
+    ("plan", "s", _REFERENCE_KEY, "plan.s.read_only_references"),
+    ("project_context", "runners", _REFERENCE_KEY,
+     "project_context.runners.read_only_references"),
+    ("reconcile", "r", _SCOPE_KEY, "reconcile.r.intent"),
+])
+def test_correction_grants_ignore_dag_level_locations_spelled_by_planner_ids(
+    tier_id, slice_id, key, location,
+):
+    from assay.primitives.plan import (
+        candidate_correction_grants,
+        candidate_correction_guard,
+    )
+
+    def rename(payload):
+        payload["tiers"][0]["tier_id"] = tier_id
+        payload["tiers"][1]["depends_on"] = [tier_id]
+        named = payload["tiers"][0]["slices"][1]
+        named["id"] = named["directive"]["slice_id"] = slice_id
+
+    def edit(payload):
+        rename(payload)
+        _directive_of(payload, 0, 1)["intent"] = "Read options."
+
+    category, kind = key
+    finding = Finding(
+        id=category,
+        severity="High",
+        category=category,
+        evidence=(Evidence(
+            kind=kind,
+            location=location,
+            excerpt="a DAG-level error",
+        ),),
+        suggested_action="fix it",
+        source="deterministic",
+    )
+    before = _correction_dag(rename)
+    after = _correction_dag(edit)
+
+    assert candidate_correction_grants(before, (finding,)) == ()
+    findings = candidate_correction_guard(
+        before=before, after=after, findings=(finding,),
+    )
+    assert [f.id for f in findings] == [
+        f"candidate_correction_unrelated_delta__{slice_id}"
+    ]
+    if key == _REFERENCE_KEY:
+        # The single-track repair grants no intent there either.
+        delta = _single_track_delta(after, finding, before=before)
+        assert delta is not None
+        assert delta.id == "candidate_repair_unrelated_delta"
+
+
+def test_correction_grants_are_typed_per_slice():
+    from assay.primitives.plan import (
+        CandidateCorrectionGrant,
+        candidate_correction_grants,
+    )
+
+    grants = candidate_correction_grants(
+        _correction_dag(), (_scope_finding(), _reference_finding()),
+    )
+
+    assert grants == (CandidateCorrectionGrant(
+        tier_id="t0",
+        slice_id="s1",
+        fields=frozenset({
+            "intent", "files_in_scope", "blast_radius", "read_only_references",
+        }),
+        scope_paths=frozenset({"pkg/engine.py"}),
+    ),)
+
+
+def test_correction_grants_cover_assay_gate_locations():
+    from assay.primitives.plan import candidate_correction_grants
+
+    dag = _correction_dag()
+    gate_findings = (
+        *_requirement_ref_source_findings(
+            _correction_dag(
+                lambda p: _directive_of(p, 1, 0).update(requirement_refs=["x"])
+            ),
+            root_spec=_make_spec(),
+            round_index=0,
+        ),
+        Finding(
+            id="parallel_conflict_t0_s0_s1",
+            severity="Critical",
+            category="other",
+            evidence=(Evidence(
+                kind="parallel_conflict", location="t0:s0|s1", excerpt="shared",
+            ),),
+            suggested_action="split",
+            source="deterministic",
+        ),
+    )
+
+    grants = {
+        grant.slice_id: grant.fields
+        for grant in candidate_correction_grants(dag, gate_findings)
+    }
+    assert grants == {
+        "s0": frozenset({"files_in_scope", "creates_paths"}),
+        "s1": frozenset({"files_in_scope", "creates_paths"}),
+        "s2": frozenset({"requirement_refs"}),
+    }
+
+
+# Every location form a finding could carry for slice s1 of tier t0.
+_S1_LOCATION_FORMS = (
+    "t0.s1",
+    "t0.s1.intent",
+    "t0.s1.read_only_references",
+    "t0.s1.files_in_scope",
+    "t0.s1.creates_paths",
+    "t0.s1.directive.slice_id",
+    "tier_dag[t0].slices[s1]",
+    "tier_dag[t0].slices[s1].directive.intent",
+    "tier_dag[t0].slices[s1].directive.verify_mode",
+    "t0:s1",
+    "t0:s1|s0",
+    "tiers[0].slices[1].directive.requirement_refs",
+    "tiers[0].slices[1].directive.requirement_refs[0]",
+)
+
+_S1_INTENT = "tier_dag[t0].slices[s1].directive.intent"
+
+# The location form each entry of the grant table is emitted at, for s1.
+_S1_PINNED_LOCATIONS = {
+    ("scope_omits_referenced_path", "intent_text_scan"): {"t0.s1.intent"},
+    ("read_only_source_invalid", "source_reference_validation"): {
+        "t0.s1.read_only_references",
+    },
+    ("phantom_reference", "filesystem_check"): {"t0.s1.files_in_scope"},
+    ("scope_escape", "path_containment"): {
+        "t0.s1.files_in_scope", "t0.s1.creates_paths",
+    },
+    ("overwrite_collision", "filesystem_check"): {"t0.s1.creates_paths"},
+    ("phantom_anchor", "filesystem_check"): {"t0.s1.creates_paths"},
+    ("creates_path_not_file", "plan_structure"): {"t0.s1.creates_paths"},
+    ("slice_identity_mismatch", "plan_structure"): {"t0.s1.directive.slice_id"},
+    ("blast_radius", "directive_path"): {"tier_dag[t0].slices[s1]"},
+    ("blast_radius", "scope_size"): {"tier_dag[t0].slices[s1]"},
+    ("creates_declaration", "intent_excerpt"): {_S1_INTENT},
+    ("deletion", "intent_excerpt"): {_S1_INTENT},
+    ("phantom_symbol", "intent_symbol"): {_S1_INTENT},
+    ("ungrounded_citation", "intent_cite"): {_S1_INTENT},
+    ("verify_mode", "directive_field"): {
+        "tier_dag[t0].slices[s1].directive.verify_mode",
+    },
+    ("other", "missing_requirement_ref"): {
+        "tiers[0].slices[1].directive.requirement_refs",
+    },
+    ("other", "non_root_requirement_ref"): {
+        "tiers[0].slices[1].directive.requirement_refs[0]",
+    },
+    ("other", "empty_plan_scope"): {"t0:s1"},
+    ("other", "parallel_conflict"): {"t0:s1|s0"},
+}
+
+
+def _located_finding(category: str, kind: str, location: str) -> Finding:
+    return Finding(
+        id=f"{category}__{kind}",
+        severity="High",
+        category=category,
+        evidence=(Evidence(kind=kind, location=location, excerpt="located"),),
+        suggested_action="fix it",
+        source="deterministic",
+    )
+
+
+def test_correction_grant_table_pins_one_location_form_per_entry():
+    from assay.primitives.plan import _CANDIDATE_CORRECTION_FIELD_GRANTS
+
+    assert set(_S1_PINNED_LOCATIONS) == set(_CANDIDATE_CORRECTION_FIELD_GRANTS)
+
+
+@pytest.mark.parametrize("location", _S1_LOCATION_FORMS)
+@pytest.mark.parametrize("entry", sorted(_S1_PINNED_LOCATIONS))
+def test_correction_grants_match_only_the_pinned_location_form(entry, location):
+    from assay.primitives.plan import candidate_correction_grants
+
+    finding = _located_finding(*entry, location)
+    named = {
+        grant.slice_id
+        for grant in candidate_correction_grants(_correction_dag(), (finding,))
+    }
+
+    assert ("s1" in named) == (location in _S1_PINNED_LOCATIONS[entry])
+
+
+@pytest.mark.parametrize("empty_tier_id", ["t0.s1", "t0:s1"])
+def test_correction_grants_ignore_a_tier_id_spelled_as_a_slice_location(
+    empty_tier_id,
+):
+    from assay.primitives.plan import (
+        candidate_correction_grants,
+        candidate_correction_guard,
+    )
+
+    def add_empty_tier(payload):
+        payload["tiers"].append(
+            {"tier_id": empty_tier_id, "depends_on": ["t1"], "slices": []}
+        )
+
+    def shrink(payload):
+        add_empty_tier(payload)
+        _directive_of(payload, 0, 1)["files_in_scope"] = []
+        _directive_of(payload, 0, 1)["creates_paths"] = ["pkg/settings.py"]
+
+    finding = _located_finding("other", "empty_plan_scope", empty_tier_id)
+    before = _correction_dag(add_empty_tier)
+
+    assert candidate_correction_grants(before, (finding,)) == ()
+    findings = candidate_correction_guard(
+        before=before, after=_correction_dag(shrink), findings=(finding,),
+    )
+    assert [f.id for f in findings] == ["candidate_correction_unrelated_delta__s1"]
+
+
+def test_correction_grants_nothing_for_a_location_two_slices_render():
+    from assay.primitives.plan import (
+        candidate_correction_grants,
+        candidate_correction_guard,
+    )
+
+    # Slice "x.s1" of tier t0 and slice "s1" of tier "t0.x" both render the
+    # scope location "t0.x.s1.intent".
+    def collide(payload):
+        first = payload["tiers"][0]["slices"][0]
+        first["id"] = first["directive"]["slice_id"] = "x.s1"
+        extra = copy.deepcopy(payload["tiers"][1]["slices"][0])
+        extra["id"] = extra["directive"]["slice_id"] = "s1"
+        extra["directive"]["files_in_scope"] = ["pkg/extra.py"]
+        payload["tiers"].append(
+            {"tier_id": "t0.x", "depends_on": ["t1"], "slices": [extra]}
+        )
+
+    def edit(tier, index):
+        def apply(payload):
+            collide(payload)
+            _directive_of(payload, tier, index)["intent"] = "Changed."
+        return apply
+
+    finding = _scope_finding("t0.x.s1.intent", targets=())
+    before = _correction_dag(collide)
+
+    assert candidate_correction_grants(before, (finding,)) == ()
+    for tier, index, slice_id in ((0, 0, "x.s1"), (2, 0, "s1")):
+        findings = candidate_correction_guard(
+            before=before, after=_correction_dag(edit(tier, index)),
+            findings=(finding,),
+        )
+        assert [f.id for f in findings] == [
+            f"candidate_correction_unrelated_delta__{slice_id}"
+        ]
+
+
+def test_correction_scope_paths_come_only_from_scope_granting_findings():
+    def widen(payload):
+        _directive_of(payload, 0, 1)["files_in_scope"].append("pkg/engine.py")
+
+    # The reference finding grants no scope field, so its targets name no
+    # path the slice may gain; the scope finding names none.
+    reference = dataclasses.replace(
+        _reference_finding(), targets=("pkg/engine.py",),
+    )
+    findings = _guard(
+        _correction_dag(widen), (reference, _scope_finding(targets=())),
+    )
+
+    assert [f.id for f in findings] == ["candidate_correction_scope_gain__s1"]
+
+
+def test_correction_scope_gain_excerpt_names_the_targets_it_checks():
+    def widen(payload):
+        _directive_of(payload, 0, 1)["files_in_scope"].append("pkg/named.py")
+
+    # A finding on another slice names the path; it grants s1 nothing.
+    elsewhere = _scope_finding(
+        "t1.s2.intent", path="pkg/named.py", targets=("pkg/named.py",),
+    )
+    findings = {
+        f.id: f for f in _guard(_correction_dag(widen), (elsewhere,))
+    }
+
+    assert findings["candidate_correction_scope_gain__s1"].evidence[0].excerpt == (
+        "correction gave slice 's1' write scope ['pkg/named.py'] outside the "
+        "targets of the findings that grant this slice a scope field; those "
+        "targets were []"
+    )
+
+
+def _single_track_delta(after: TierDAG, *findings: Finding, before=None):
+    return _candidate_repair_delta_finding(
+        before=_correction_dag() if before is None else before,
+        after=after,
+        source="candidate_validator",
+        findings=tuple(findings),
+    )
+
+
+@pytest.mark.parametrize("reference_id", [
+    "requirement_refs", "verify_mode", "files_in_scope", "creates_paths",
+    "slice_id", "dependency-intent", "cycle", "blast_radius",
+])
+def test_single_track_reference_finding_grants_nothing_its_text_spells(
+    reference_id,
+):
+    def rewire(payload):
+        payload["tiers"][1]["depends_on"] = []
+
+    def edit_field(field, value):
+        def apply(payload):
+            _directive_of(payload, 0, 1)[field] = value
+        return apply
+
+    finding = _reference_finding(reference_id)
+    for edit in (
+        edit_field("requirement_refs", ["the thing"]),
+        edit_field("verify_mode", "build_only"),
+        edit_field("blast_radius", {"max_files": 9, "languages": []}),
+        rewire,
+        # Neither the write scope nor the slice id of the named slice.
+        edit_field("files_in_scope", ["pkg/settings.py", "pkg/extra.py"]),
+        edit_field("files_in_scope", []),
+        edit_field("creates_paths", ["pkg/new.py"]),
+        edit_field("slice_id", "s1-renamed"),
+    ):
+        delta = _single_track_delta(_correction_dag(edit), finding)
+        assert delta is not None
+        assert delta.id == "candidate_repair_unrelated_delta"
+
+
+def test_single_track_reference_finding_grants_its_slice_references_and_intent():
+    def fix_named_slice(payload):
+        directive = _directive_of(payload, 0, 1)
+        directive["read_only_references"] = []
+        directive["intent"] = "Read options; pkg/engine.py calls it."
+
+    def touch_other_slice(field, value):
+        def apply(payload):
+            fix_named_slice(payload)
+            _directive_of(payload, 0, 0)[field] = value
+        return apply
+
+    finding = _reference_finding()
+    assert _single_track_delta(_correction_dag(fix_named_slice), finding) is None
+    for edit in (
+        touch_other_slice("intent", "Add the store and more."),
+        touch_other_slice("read_only_references", [{
+            "reference_id": "ref-other",
+            "path": "pkg/other.py",
+            "sha256": "sha256:" + "d" * 64,
+            "start_line": 1,
+            "end_line": 2,
+        }]),
+    ):
+        assert _single_track_delta(_correction_dag(edit), finding) is not None
+
+
+def test_single_track_reference_category_of_another_kind_keeps_the_text_grant():
+    def edit_verify_mode(payload):
+        _directive_of(payload, 0, 0)["verify_mode"] = "build_only"
+
+    # Only the located kind is exempt from the text grant: a finding of the
+    # same category whose entries are all of another kind still grants the
+    # field its excerpt spells.
+    other_kind = dataclasses.replace(
+        _reference_finding(),
+        evidence=(dataclasses.replace(
+            _reference_finding().evidence[0], kind="another_check",
+        ),),
+    )
+    assert _single_track_delta(
+        _correction_dag(edit_verify_mode), other_kind,
+    ) is None
+    assert _single_track_delta(
+        _correction_dag(edit_verify_mode), _reference_finding(),
+    ) is not None
+    # One entry of the located kind keeps the whole finding from the text
+    # grant, so its entry of another kind spells no field either.
+    mixed = dataclasses.replace(
+        _reference_finding(),
+        evidence=(*_reference_finding().evidence, *other_kind.evidence),
+    )
+    assert _single_track_delta(_correction_dag(edit_verify_mode), mixed) is not None
+
+
+def test_single_track_reference_finding_at_an_unresolved_location_grants_no_intent():
+    def edit_intent(payload):
+        _directive_of(payload, 0, 1)["intent"] = "Read options."
+
+    def drop_references(payload):
+        _directive_of(payload, 0, 1)["read_only_references"] = []
+
+    dag_level = _located_finding(
+        "read_only_source_invalid", "source_reference_validation",
+        "tier_dag.read_only_references",
+    )
+    unknown = _located_finding(
+        "read_only_source_invalid", "source_reference_validation",
+        "t0.s9.read_only_references",
+    )
+
+    # The candidate-wide location still grants read-only references on every
+    # slice; neither it nor an unknown slice grants an intent change.
+    assert _single_track_delta(_correction_dag(drop_references), dag_level) is None
+    assert _single_track_delta(_correction_dag(edit_intent), dag_level) is not None
+    assert _single_track_delta(_correction_dag(edit_intent), unknown) is not None
+    assert _single_track_delta(_correction_dag(drop_references), unknown) is not None
+
+    # A real slice named in any form other than the pinned one grants nothing.
+    for location in (
+        "t0:s1",
+        "t0.s1.intent",
+        "tier_dag[t0].slices[s1].directive.intent",
+    ):
+        other_form = _located_finding(
+            "read_only_source_invalid", "source_reference_validation", location,
+        )
+        assert _single_track_delta(
+            _correction_dag(drop_references), other_form,
+        ) is not None, location
+        assert _single_track_delta(
+            _correction_dag(edit_intent), other_form,
+        ) is not None, location
+
+
+@pytest.mark.parametrize("tier, index", [(0, 0), (0, 1), (1, 0)])
+def test_single_track_wide_reference_finding_grants_nothing_its_text_spells(
+    tier, index,
+):
+    def with_reference(payload):
+        directive = _directive_of(payload, tier, index)
+        if not directive["read_only_references"]:
+            directive["read_only_references"] = [{
+                "reference_id": "ref-other",
+                "path": "pkg/other.py",
+                "sha256": "sha256:" + "d" * 64,
+                "start_line": 1,
+                "end_line": 2,
+            }]
+
+    def edit_field(field, value):
+        def apply(payload):
+            with_reference(payload)
+            _directive_of(payload, tier, index)[field] = value
+        return apply
+
+    finding = Finding(
+        id="read_only_source_invalid__candidate",
+        severity="High",
+        category="read_only_source_invalid",
+        evidence=(Evidence(
+            kind="source_reference_validation",
+            location="tier_dag.read_only_references",
+            excerpt=(
+                "a reference overlaps a write scope; files_in_scope "
+                "creates_paths slice_id intent"
+            ),
+        ),),
+        suggested_action=(
+            "drop the reference, or change files_in_scope, creates_paths "
+            "or slice_id"
+        ),
+        source="deterministic",
+    )
+    before = _correction_dag(with_reference)
+
+    # The candidate-wide location grants read-only references on every slice.
+    assert _single_track_delta(
+        _correction_dag(edit_field("read_only_references", [])),
+        finding, before=before,
+    ) is None
+    # Nothing its text spells: not the write scope, not the slice id.
+    for edit in (
+        edit_field("files_in_scope", ["pkg/settings.py", "pkg/extra.py"]),
+        edit_field("files_in_scope", []),
+        edit_field("creates_paths", ["pkg/new.py"]),
+        edit_field("slice_id", "renamed"),
+    ):
+        delta = _single_track_delta(_correction_dag(edit), finding, before=before)
+        assert delta is not None
+        assert delta.id == "candidate_repair_unrelated_delta"
+
+
+_OTHER_REFERENCE = {
+    "reference_id": "ref-other",
+    "path": "pkg/other.py",
+    "sha256": "sha256:" + "d" * 64,
+    "start_line": 1,
+    "end_line": 2,
+}
+
+
+def _edit_directive(*edits):
+    def apply(payload):
+        for tier, index, field, value in edits:
+            _directive_of(payload, tier, index)[field] = copy.deepcopy(value)
+    return apply
+
+
+_LOCATED_GRANT_TAIL = (
+    "; that repair was also allowed ['intent', 'read_only_references'] "
+    "on slice 's1'"
+)
+
+
+@pytest.mark.parametrize("edits, extra_evidence, changed", [
+    # Another slice gains a reference.
+    ([(0, 0, "read_only_references", [_OTHER_REFERENCE])], (),
+     "['read_only_references']"),
+    # The named slice drops its reference and another slice gains one.
+    ([(0, 1, "read_only_references", []),
+      (0, 0, "read_only_references", [_OTHER_REFERENCE])], (),
+     "['read_only_references']"),
+    # A field the finding's text spells, on the named slice.
+    ([(0, 1, "verify_mode", "build_only")], (), "['verify_mode']"),
+    # A second evidence entry of the same finding located at that field.
+    ([(0, 1, "verify_mode", "build_only")],
+     (Evidence(kind="x", location="t0.s1.verify_mode", excerpt="e"),),
+     "['verify_mode']"),
+    # The intent of another slice.
+    ([(0, 0, "intent", "Changed s0.")], (), "['intent']"),
+])
+def test_single_track_delta_excerpt_names_the_located_grant(
+    edits, extra_evidence, changed,
+):
+    finding = _reference_finding()
+    finding = dataclasses.replace(
+        finding, evidence=finding.evidence + extra_evidence,
+    )
+
+    delta = _single_track_delta(_correction_dag(_edit_directive(*edits)), finding)
+
+    assert delta is not None
+    assert delta.evidence[0].excerpt == (
+        f"repair changed unrelated fields {changed}; allowed fields were []"
+        + _LOCATED_GRANT_TAIL
+    )
+
+
+def test_single_track_delta_excerpt_lists_located_grants_in_dag_order():
+    second = dataclasses.replace(
+        _reference_finding(),
+        id="read_only_source_invalid__s0",
+        evidence=(Evidence(
+            kind="source_reference_validation",
+            location="t0.s0.read_only_references",
+            excerpt="overlap",
+        ),),
+    )
+    after = _correction_dag(_edit_directive((1, 0, "verify_mode", "build_only")))
+
+    for findings in ((_reference_finding(), second), (second, _reference_finding())):
+        delta = _single_track_delta(after, *findings)
+        assert delta is not None
+        assert delta.evidence[0].excerpt == (
+            "repair changed unrelated fields ['verify_mode']; allowed fields "
+            "were []; that repair was also allowed "
+            "['intent', 'read_only_references'] on slice 's0' and "
+            "['intent', 'read_only_references'] on slice 's1'"
+        )
+
+
+def test_single_track_delta_excerpt_names_no_grant_when_slice_ids_repeat():
+    def repeat_id(payload):
+        last = payload["tiers"][1]["slices"][0]
+        last["id"] = last["directive"]["slice_id"] = "s1"
+
+    def drop_references(payload):
+        repeat_id(payload)
+        _directive_of(payload, 0, 1)["read_only_references"] = []
+
+    delta = _single_track_delta(
+        _correction_dag(drop_references), _reference_finding(),
+        before=_correction_dag(repeat_id),
+    )
+
+    # Repeated ids admit no located grant, so the excerpt names none.
+    assert delta is not None
+    assert delta.evidence[0].excerpt.endswith("; allowed fields were []")
+
+
+def test_single_track_delta_excerpt_is_unchanged_without_a_located_grant():
+    wide = _located_finding(
+        "read_only_source_invalid", "source_reference_validation",
+        "tier_dag.read_only_references",
+    )
+    unknown = _located_finding(
+        "read_only_source_invalid", "source_reference_validation",
+        "t0.s9.read_only_references",
+    )
+    intent = _correction_dag(_edit_directive((0, 1, "intent", "Read options.")))
+
+    assert _single_track_delta(intent, wide).evidence[0].excerpt == (
+        "repair changed unrelated fields ['intent']; allowed fields were "
+        "['read_only_references']"
+    )
+    assert _single_track_delta(intent, unknown).evidence[0].excerpt == (
+        "repair changed unrelated fields ['intent']; allowed fields were []"
+    )
+    # What is admitted does not change.
+    assert _single_track_delta(
+        _correction_dag(_edit_directive(
+            (0, 1, "intent", "Read options."),
+            (0, 1, "read_only_references", []),
+        )),
+        _reference_finding(),
+    ) is None
+
+
+def _name_reference_slice(slice_id):
+    def apply(payload):
+        named = payload["tiers"][0]["slices"][1]
+        named["id"] = named["directive"]["slice_id"] = slice_id
+    return apply
+
+
+def _reference_finding_on(slice_id):
+    return dataclasses.replace(
+        _reference_finding(),
+        evidence=(Evidence(
+            kind="source_reference_validation",
+            location=f"t0.{slice_id}.read_only_references",
+            excerpt="the reference overlaps the slice write scope",
+        ),),
+    )
+
+
+# Slice ids that spell a directive field or a structural token.
+_SPELLING_SLICE_IDS = ("s1", "depends_on", "files_in_scope")
+
+
+@pytest.mark.parametrize("slice_id", _SPELLING_SLICE_IDS)
+def test_single_track_delta_finding_grants_no_more_on_the_next_repair(slice_id):
+    before = _correction_dag(_name_reference_slice(slice_id))
+
+    def edit(payload):
+        _name_reference_slice(slice_id)(payload)
+        _directive_of(payload, 0, 0)["verify_mode"] = "build_only"
+
+    delta = _single_track_delta(
+        _correction_dag(edit), _reference_finding_on(slice_id), before=before,
+    )
+
+    assert delta is not None
+    assert delta.evidence[0].excerpt.endswith(
+        "; that repair was also allowed ['intent', 'read_only_references'] "
+        f"on slice {slice_id!r}"
+    )
+    # The next repair is granted what the excerpt granted before it named the
+    # located grant: the fields named ahead of it, nothing on any slice.
+    assert _candidate_repair_allowed_fields(
+        source="candidate_repair_delta_gate", findings=(delta,),
+    ) == frozenset({"verify_mode"})
+
+
+@pytest.mark.parametrize("slice_id, second", [
+    ("s1", "other_intent"),
+    ("depends_on", "rewire"),
+    ("files_in_scope", "other_scope"),
+])
+def test_single_track_second_repair_after_a_delta_rejection_stays_narrow(
+    tmp_path: Path, slice_id, second,
+):
+    first = _correction_payload()
+    _name_reference_slice(slice_id)(first)
+    repair1 = copy.deepcopy(first)
+    _directive_of(repair1, 0, 0)["verify_mode"] = "build_only"
+    repair2 = copy.deepcopy(repair1)
+    if second == "other_intent":
+        _directive_of(repair2, 1, 0)["intent"] = "Rewritten freely."
+    elif second == "rewire":
+        repair2["tiers"][1]["depends_on"] = []
+    else:
+        _directive_of(repair2, 1, 0)["files_in_scope"] = [
+            "pkg/engine.py", "pkg/elsewhere.py",
+        ]
+    calls = []
+
+    def validate_candidate(candidate):
+        calls.append(candidate)
+        return (_reference_finding_on(slice_id),) if len(calls) == 1 else ()
+
+    outcome, planner_backend, _critic, _judge = _plan_with_scripts(
+        _make_spec(),
+        Corpus(tmp_path),
+        planner=[json.dumps(p) for p in (first, repair1, repair2)],
+        critic=[_VERDICT_PASS],
+        judge=[_VERDICT_PASS],
+        policy=PlanPolicy(
+            max_critique_rounds=0,
+            judge_required=True,
+            breaker_required=False,
+            persistence_veto_threshold=2,
+        ),
+        candidate_validator=validate_candidate,
+        max_candidate_validation_repairs=2,
+    )
+
+    assert len(planner_backend.invocations) == 3
+    assert outcome.decision == "rejected"
+    assert outcome.status == "planner_contract_failure"
+    assert outcome.spec.tier_dag is None
+
+
+def test_fixed_candidate_still_refuses_candidate_validation_repairs(tmp_path):
+    with pytest.raises(
+        ValueError, match="does not permit candidate validation repairs",
+    ):
+        plan(
+            _make_spec(),
+            candidate_dag=_fixed_candidate(),
+            critic_backend=object(),
+            judge_backend=object(),
+            corpus=Corpus(tmp_path),
+            critic_rubric=_rubric("critic"),
+            judge_rubric=_rubric("judge"),
+            max_candidate_validation_repairs=1,
+        )
+
+
+def _missing_scope_finding() -> Finding:
+    return Finding(
+        id="missing_files_in_scope__s0__src/thing.py",
+        severity="Critical",
+        category="phantom_reference",
+        evidence=(Evidence(
+            kind="filesystem_check",
+            location="t0.s0.files_in_scope",
+            excerpt="src/thing.py does not exist",
+        ),),
+        suggested_action="correct files_in_scope",
+        source="deterministic",
+    )
+
+
+def test_correction_prompt_is_the_existing_repair_prompt(tmp_path):
+    from assay.primitives.plan import (
+        CandidateCorrectionPrompt,
+        render_candidate_correction_prompt,
+    )
+
+    finding = _missing_scope_finding()
+    seen: list[TierDAG] = []
+
+    def validate_candidate(candidate):
+        seen.append(candidate)
+        return (finding,)
+
+    policy = PlanPolicy(
+        max_critique_rounds=0,
+        judge_required=False,
+        breaker_required=False,
+        max_total_slices=7,
+        max_total_tiers=3,
+        planner_guidance="Keep increments small.",
+    )
+    spec = _make_spec()
+    outcome, planner_backend, _, _ = _plan_with_scripts(
+        spec,
+        Corpus(tmp_path),
+        planner=[json.dumps(_DAG_OK), json.dumps(_DAG_OK)],
+        critic=[],
+        policy=policy,
+        candidate_validator=validate_candidate,
+        max_candidate_validation_repairs=1,
+    )
+    assert outcome.status == "planner_contract_failure"
+    repair_invocation = planner_backend.invocations[1]
+
+    prompt = render_candidate_correction_prompt(
+        spec, seen[0], (finding,), backend=planner_backend, policy=policy,
+    )
+
+    assert isinstance(prompt, CandidateCorrectionPrompt)
+    assert prompt.system == repair_invocation.system
+    assert prompt.user == repair_invocation.user
+    assert prompt.response_schema == repair_invocation.response_schema
+    assert prompt.user.count('"suggested_action": "correct files_in_scope"') == 1
+
+
+def test_correction_prompt_omits_the_relative_bound_of_a_later_gate_repair(tmp_path):
+    from assay.primitives.plan import render_candidate_correction_prompt
+
+    unquoted = copy.deepcopy(_DAG_OK)
+    unquoted["tiers"][0]["slices"][0]["directive"]["requirement_refs"] = [
+        "a clause the task never states",
+    ]
+    policy = PlanPolicy(
+        max_critique_rounds=0, judge_required=False, breaker_required=False,
+    )
+    spec = _make_spec()
+    _, planner_backend, _, _ = _plan_with_scripts(
+        spec,
+        Corpus(tmp_path),
+        planner=[json.dumps(unquoted), json.dumps(unquoted)],
+        critic=[],
+        policy=policy,
+        candidate_validator=lambda candidate: (),
+        max_candidate_validation_repairs=1,
+    )
+    repair = planner_backend.invocations[1]
+    candidate = _parse_tier_dag(unquoted)
+    findings = _requirement_ref_source_findings(
+        candidate, root_spec=spec, round_index=0,
+    )
+    assert findings
+
+    prompt = render_candidate_correction_prompt(
+        spec, candidate, findings, backend=planner_backend, policy=policy,
+    )
+
+    assert prompt.system == repair.system
+    rendered, sent = prompt.user.splitlines(), repair.user.splitlines()
+    assert set(rendered) <= set(sent)
+    extra = [line for line in sent if line not in set(rendered)]
+    assert any("at most" in line and "total slices" in line for line in extra)
+
+
+def test_correction_prompt_reads_the_spec_policy_by_default():
+    from assay.primitives.plan import render_candidate_correction_prompt
+
+    spec = dataclasses.replace(
+        _make_spec(), plan_policy=PlanPolicy(max_total_tiers=4),
+    )
+    prompt = render_candidate_correction_prompt(
+        spec, _fixed_candidate(), (_missing_scope_finding(),),
+        backend=ScriptedBackend([]),
+    )
+    assert "at most 4 total tiers" in prompt.user
+    assert "Previous canonical TierDAG" in prompt.user
+
+
+def test_correction_prompt_is_the_repair_of_the_candidate_the_validator_saw(
+    tmp_path,
+):
+    from assay.primitives.plan import render_candidate_correction_prompt
+
+    finding = _missing_scope_finding()
+    seen: list[TierDAG] = []
+
+    def mark(candidate):
+        tier = candidate.tiers[0]
+        first = tier.slices[0]
+        directive = dataclasses.replace(
+            first.directive, intent=first.directive.intent + " Marked.",
+        )
+        return dataclasses.replace(candidate, tiers=(dataclasses.replace(
+            tier, slices=(dataclasses.replace(first, directive=directive),),
+        ),))
+
+    def validate_candidate(candidate):
+        seen.append(candidate)
+        return (finding,)
+
+    policy = PlanPolicy(
+        max_critique_rounds=0, judge_required=False, breaker_required=False,
+    )
+    spec = _make_spec()
+    _, planner_backend, _, _ = _plan_with_scripts(
+        spec,
+        Corpus(tmp_path),
+        planner=[json.dumps(_DAG_OK), json.dumps(_DAG_OK)],
+        critic=[],
+        policy=policy,
+        candidate_transform=mark,
+        candidate_validator=validate_candidate,
+        max_candidate_validation_repairs=1,
+    )
+    repair = planner_backend.invocations[1]
+
+    def render(candidate):
+        return render_candidate_correction_prompt(
+            spec, candidate, (finding,), backend=planner_backend, policy=policy,
+        )
+
+    # Equal for the candidate as the validator received it, after the
+    # transform; not for the planner's parsed output.
+    assert render(seen[0]).user == repair.user
+    assert render(_parse_tier_dag(_DAG_OK)).user != repair.user
+
+
+def test_correction_prompt_omits_the_compaction_section_of_a_size_repair(
+    tmp_path,
+):
+    from assay.primitives.plan import render_candidate_correction_prompt
+
+    candidate = _correction_dag()
+    policy = PlanPolicy(
+        max_critique_rounds=0, judge_required=False, breaker_required=False,
+        max_total_slices=2, inflation_compaction_retries=1,
+    )
+    spec = _make_spec()
+    _, planner_backend, _, _ = _plan_with_scripts(
+        spec,
+        Corpus(tmp_path),
+        planner=[json.dumps(_correction_payload())] * 2,
+        critic=[],
+        policy=policy,
+        candidate_validator=lambda _candidate: (),
+        max_candidate_validation_repairs=1,
+    )
+    repair = planner_backend.invocations[1]
+    bound = Finding(
+        id="plan_size_bound_exceeded",
+        severity="High",
+        category="other",
+        evidence=(Evidence(
+            kind="plan_size_bound",
+            location="plan_round_0",
+            excerpt=(
+                "3 slices exceeds cap 2; anchor=3, the complete DAG must "
+                "preserve intent within the cap"
+            ),
+        ),),
+        suggested_action=(
+            "compact tightly coupled work into independently implementable "
+            "and verifiable increments while preserving all original "
+            "behavior and grounded paths"
+        ),
+        source="deterministic",
+    )
+
+    prompt = render_candidate_correction_prompt(
+        spec, candidate, (bound,), backend=planner_backend, policy=policy,
+    )
+
+    assert prompt.system == repair.system
+    rendered, sent = prompt.user.splitlines(), repair.user.splitlines()
+    assert [line for line in rendered if line not in set(sent)] == []
+    extra = [line for line in sent if line not in set(rendered)]
+    assert extra[0] == "## Required bounded compaction repair"
+    assert len(extra) == 2 and "compaction repair" in extra[1]
+
+
+def test_correction_prompt_shows_one_finding_per_feedback_key():
+    from assay.primitives.plan import render_candidate_correction_prompt
+
+    def finding(
+        finding_id, *, source_id="artifact", kind="filesystem_check",
+        location="t0.s0.files_in_scope", action="correct files_in_scope",
+    ):
+        return Finding(
+            id=finding_id,
+            severity="High",
+            category="phantom_reference",
+            evidence=(Evidence(
+                kind=kind,
+                location=location,
+                excerpt="the path does not exist",
+                source_id=source_id,
+            ),),
+            suggested_action=action,
+            source="deterministic",
+        )
+
+    def shown(*findings):
+        user = render_candidate_correction_prompt(
+            _make_spec(), _fixed_candidate(), findings, backend=object(),
+        ).user
+        return [f.id for f in findings if f'"id": "{f.id}"' in user]
+
+    # Every source that begins with prior: counts as one; the later is shown.
+    assert shown(
+        finding("first", source_id="prior:critic:1:x"),
+        finding("second", source_id="prior:judge:2:y"),
+    ) == ["second"]
+    # Other sources and the kind are compared exactly.
+    assert shown(
+        finding("first", source_id="alpha"), finding("second", source_id="beta"),
+    ) == ["first", "second"]
+    assert shown(
+        finding("first"), finding("second", kind="FILESYSTEM_CHECK"),
+    ) == ["first", "second"]
+    # The location is lowercased and trimmed, with character spans ignored;
+    # the action is lowercased with whitespace collapsed.
+    assert shown(
+        finding("first", location="t0.s0.files_in_scope chars:1-4"),
+        finding(
+            "second",
+            location=" T0.S0.FILES_IN_SCOPE chars:7-9 ",
+            action="Correct  files_in_scope",
+        ),
+    ) == ["second"]
+
+
+def test_correction_names_are_exported_as_public_api():
+    import assay.primitives as primitives
+
+    plan_module = sys.modules["assay.primitives.plan"]
+    for name in (
+        "CandidateCorrectionGrant",
+        "CandidateCorrectionPrompt",
+        "candidate_correction_grants",
+        "candidate_correction_guard",
+        "render_candidate_correction_prompt",
+    ):
+        assert name in primitives.__all__
+        assert name in plan_module.__all__
+        assert getattr(primitives, name) is getattr(plan_module, name)
+
+
+def _candidate_validation_reasoning(corpus: Corpus, outcome) -> list[str]:
+    return [
+        verdict.reasoning
+        for verdict in _staged_verdicts(corpus, outcome)
+        if verdict.rubric == "candidate_validation"
+    ]
+
+
+def test_candidate_validation_verdict_names_the_fixed_candidate_rule(tmp_path):
+    corpus = Corpus(tmp_path)
+    outcome = plan(
+        _make_spec(),
+        candidate_dag=_fixed_candidate(),
+        critic_backend=object(),
+        judge_backend=object(),
+        corpus=corpus,
+        critic_rubric=_rubric("critic"),
+        judge_rubric=_rubric("judge"),
+        candidate_validator=lambda _candidate: (_missing_scope_finding(),),
+    )
+
+    (reasoning,) = _candidate_validation_reasoning(corpus, outcome)
+    assert outcome.status == "candidate_validation_rejected"
+    assert "exhausted" not in reasoning
+    assert reasoning.endswith(
+        "a fixed candidate permits no correction; revised bytes require a "
+        "new invocation."
+    )
+
+
+def test_candidate_validation_verdict_names_a_zero_allowance(tmp_path):
+    corpus = Corpus(tmp_path)
+    outcome, _, _, _ = _plan_with_scripts(
+        _make_spec(),
+        corpus,
+        planner=[json.dumps(_DAG_OK)],
+        critic=[],
+        policy=PlanPolicy(max_critique_rounds=0, judge_required=False),
+        candidate_validator=lambda _candidate: (_missing_scope_finding(),),
+    )
+
+    (reasoning,) = _candidate_validation_reasoning(corpus, outcome)
+    assert outcome.status == "planner_contract_failure"
+    assert "exhausted" not in reasoning
+    assert reasoning.endswith("no correction is allowed (allowance 0).")
+
+
+def test_candidate_validation_verdict_counts_used_corrections(tmp_path):
+    corpus = Corpus(tmp_path)
+    outcome, _, _, _ = _plan_with_scripts(
+        _make_spec(),
+        corpus,
+        planner=[json.dumps(_DAG_OK), json.dumps(_DAG_OK)],
+        critic=[],
+        policy=PlanPolicy(max_critique_rounds=0, judge_required=False),
+        candidate_validator=lambda _candidate: (_missing_scope_finding(),),
+        max_candidate_validation_repairs=1,
+    )
+
+    first, second = _candidate_validation_reasoning(corpus, outcome)
+    assert first.endswith("one bounded Planner-only correction was authorized.")
+    assert second.endswith("1 of 1 bounded correction(s) used; none remains.")
+
+
+def test_planner_protocol_states_the_reference_rules():
+    prompt = " ".join(_PLANNER_SYSTEM_PROMPT.split())
+
+    assert (
+        "Refer to a read-only reference in intent only by its `reference_id`, "
+        "never by its path." in prompt
+    )
+    assert (
+        "Never cite a file in the slice's own `files_in_scope` or "
+        "`creates_paths` as a read-only reference." in prompt
+    )
+    assert "Refer to the stable ID in intent;" not in prompt

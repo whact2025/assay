@@ -246,8 +246,11 @@ from assay.corpus import (
 
 The primitives package re-exports selected controls such as
 `RuleContextRequiredError`, `GitCaptureError`, `ReviewResponseRepairPolicy`,
-`markup_only_requirement_repair`, and `RequirementRefRepair`. Other
-specialized errors are imported from the module that owns them:
+`markup_only_requirement_repair`, `RequirementRefRepair`,
+`candidate_correction_guard`, `candidate_correction_grants`,
+`CandidateCorrectionGrant`, `render_candidate_correction_prompt`, and
+`CandidateCorrectionPrompt`. Other specialized errors are imported from the
+module that owns them:
 
 ```python
 from assay.primitives.bench import BenchRunnerError
@@ -687,6 +690,27 @@ disallows Planner tools and candidate-repair attempts, and requires one
 independent Critic and Judge review even when the stored policy normally makes
 Judge optional. A revise, reject, or inconclusive decision never installs the
 DAG; the caller must correct the source and start a new review invocation.
+For a model-authored correction, `render_candidate_correction_prompt`
+returns the planner repair prompt. Its bytes equal the repair `plan` sends when
+its `candidate_validator` rejects the candidate of its first planner call (as
+the validator received it, after any `candidate_transform`), with no earlier
+planner feedback, the same spec, policy and prompt toolset, and no invocation
+tools; for findings of `plan`'s later gates its own repair can also carry a
+slice bound relative to the first candidate to pass the candidate validator,
+where the policy's `cumulative_inflation_ratio` is finite and that bound is
+lower than `max_total_slices` or no `max_total_slices` is set (with the "Hard
+plan bounds" heading and its closing sentence when the policy sets neither
+`max_total_slices` nor `max_total_tiers`), and, for a plan-size finding, a
+required-compaction section.
+`candidate_correction_guard` admits the revised DAG only if it keeps every
+tier, tier attribute and slice in place and changes nothing but the fields
+that the deterministic findings the correction prompt carries grant, on the
+slices their pinned location forms name (`docs/PUBLIC_API.md` lists the
+table). A slice's write scope may gain only the targets of the findings that
+grant that slice a scope field. A slice whose grant does not include
+`read_only_references` and that gains any of those targets may also drop
+exactly all of its own read-only references to the targets it gains or to a
+path under one of them, and nothing else; keeping them all is also admitted.
 
 Each planner invocation advertises a strict `TierDAG` response schema. The
 parsed candidate is checked for same-tier write-scope conflicts, authoritative
@@ -709,7 +733,10 @@ stable `reference_id`, project-relative normalized POSIX `path`, whole-file
 never add edit authority, blast radius or parallel write conflicts. Empty
 references are omitted from persisted canonical data and review artifacts,
 preserving historical hashes. Literal source paths and locators belong in the
-structured references; directive prose can refer to their stable IDs.
+structured references. The planner protocol tells the planner to refer to a
+read-only reference in intent only by its `reference_id`, never by its path,
+and never to cite a file in the slice's own `files_in_scope` or
+`creates_paths` as a read-only reference.
 
 `candidate_context_provider(candidate)` optionally supplies a `Mapping[str,
 str]` of verified source evidence after candidate admission. Assay captures one

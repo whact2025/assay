@@ -63,3 +63,45 @@ def test_local_markdown_links_resolve() -> None:
     assert not missing, "broken repository-local Markdown links:\n" + "\n".join(
         missing
     )
+
+
+_GRANT_ROW_RE = re.compile(
+    r"^\| `(?P<category>[^`]+)` \| `(?P<kind>[^`]+)` \| (?P<fields>[^|]+) "
+    r"\| `(?P<form>(?:[^`\\]|\\.)+)` \|$",
+    re.MULTILINE,
+)
+
+
+def test_public_api_lists_the_correction_grant_table() -> None:
+    """The documented grant table equals the guard's own two constants."""
+
+    from assay.primitives.plan import (
+        _CANDIDATE_CORRECTION_FIELD_GRANTS,
+        _CANDIDATE_CORRECTION_LOCATION_FORMS,
+    )
+
+    text = (_ROOT / "docs" / "PUBLIC_API.md").read_text(encoding="utf-8")
+    listed = [
+        (
+            (match.group("category"), match.group("kind")),
+            tuple(
+                field.strip().strip("`")
+                for field in match.group("fields").split(",")
+            ),
+            match.group("form").replace("\\|", "|"),
+        )
+        for match in _GRANT_ROW_RE.finditer(text)
+    ]
+    expected = [
+        (
+            key,
+            tuple(sorted(fields)),
+            _CANDIDATE_CORRECTION_LOCATION_FORMS[key],
+        )
+        for key, fields in _CANDIDATE_CORRECTION_FIELD_GRANTS.items()
+    ]
+
+    assert set(_CANDIDATE_CORRECTION_LOCATION_FORMS) == set(
+        _CANDIDATE_CORRECTION_FIELD_GRANTS
+    )
+    assert listed == expected
