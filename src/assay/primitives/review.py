@@ -434,6 +434,12 @@ class ReviewResponseRepairPolicy:
     repair_unresolved_source_anchor_from_unique_exact_excerpt: bool = False
     repair_unique_whitespace_normalized_excerpt_char_spans: bool = False
     repair_unique_json_quote_escaped_excerpt_char_spans: bool = False
+    # Remove an evidence item whose ``anchor:`` reference did not resolve, but
+    # only from a finding or criterion result that keeps at least one item
+    # materialized from the supplied catalog in the same response. Effective
+    # only with ``materialize_source_anchors``. It never adds, rewrites, or
+    # reorders evidence and never relaxes ``require_source_anchors``.
+    drop_unresolved_source_anchor_evidence: bool = False
 
     def __post_init__(self) -> None:
         for name in (
@@ -441,6 +447,7 @@ class ReviewResponseRepairPolicy:
             "repair_unresolved_source_anchor_from_unique_exact_excerpt",
             "repair_unique_whitespace_normalized_excerpt_char_spans",
             "repair_unique_json_quote_escaped_excerpt_char_spans",
+            "drop_unresolved_source_anchor_evidence",
             "materialize_source_anchors",
             "materialize_json_paths",
             "require_source_anchors",
@@ -2613,6 +2620,79 @@ def _fully_satisfied_revise_pass_candidate(
     return True
 
 
+def _drop_unresolved_source_anchor_evidence(
+    working: dict[str, Any],
+    actions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove unresolved anchor evidence beside catalog-bound evidence.
+
+    ``working`` has already passed every per-item canonicalization, so a known
+    anchor is now a ``chars:`` span and any location still starting with
+    ``anchor:`` names no unique retained span. Within one finding or criterion
+    result, those items are removed only when the same container holds at least
+    one item that this response materialized from the supplied anchor catalog.
+    A container without such an item is left unchanged and fails closed.
+    Paths in the returned actions, like every other action, index the input
+    payload.
+    """
+
+    materialized = {
+        action["path"]
+        for action in actions
+        if action["operation"] == "materialize_source_anchor"
+    }
+    dropped: list[dict[str, Any]] = []
+    for collection_name in ("findings", "criterion_results"):
+        collection = working.get(collection_name)
+        if not isinstance(collection, list):
+            continue
+        for item_index, item in enumerate(collection):
+            if not isinstance(item, dict):
+                continue
+            evidence_items = item.get("evidence")
+            if not isinstance(evidence_items, list):
+                continue
+            prefix = f"{collection_name}[{item_index}].evidence"
+            resolved = sum(
+                1
+                for evidence_index in range(len(evidence_items))
+                if f"{prefix}[{evidence_index}]" in materialized
+            )
+            unresolved = [
+                evidence_index
+                for evidence_index, evidence in enumerate(evidence_items)
+                if isinstance(evidence, dict)
+                and set(evidence) == _EVIDENCE_FIELDS
+                and isinstance(evidence.get("location"), str)
+                and evidence["location"].startswith("anchor:")
+            ]
+            if not resolved or not unresolved:
+                continue
+            for evidence_index in unresolved:
+                evidence = evidence_items[evidence_index]
+                excerpt = evidence.get("excerpt")
+                dropped.append({
+                    "operation": "drop_unresolved_source_anchor_evidence",
+                    "path": f"{prefix}[{evidence_index}]",
+                    "before": {
+                        "location_sha256": _text_hash(evidence["location"]),
+                        "excerpt_sha256": (
+                            _text_hash(excerpt)
+                            if isinstance(excerpt, str)
+                            else None
+                        ),
+                    },
+                    "remaining_materialized_evidence": resolved,
+                })
+            removed = set(unresolved)
+            item["evidence"] = [
+                evidence
+                for evidence_index, evidence in enumerate(evidence_items)
+                if evidence_index not in removed
+            ]
+    return dropped
+
+
 def _canonicalize_review_response(
     payload: Mapping[str, Any],
     *,
@@ -2932,6 +3012,12 @@ def _canonicalize_review_response(
             "before_location": location,
             "after_location": repaired_location,
         })
+
+    if (
+        policy.drop_unresolved_source_anchor_evidence
+        and policy.materialize_source_anchors
+    ):
+        actions.extend(_drop_unresolved_source_anchor_evidence(working, actions))
 
     if policy.derive_decision_from_criterion_results:
         derivation = _derive_review_decision(working, rubric)

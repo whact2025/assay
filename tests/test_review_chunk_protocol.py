@@ -2009,6 +2009,7 @@ def test_terminal_reducer_repairs_span_and_attaches_report(
         "require_source_anchors": False,
         "derive_decision_from_criterion_results": False,
         "recover_fully_satisfied_revise_to_pass": False,
+        "drop_unresolved_source_anchor_evidence": False,
         "source_anchor_chars": 512,
     }
     degradation = rubric_artifact["response_repair_degradation"]
