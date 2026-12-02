@@ -1493,6 +1493,257 @@ def test_unknown_anchor_exact_excerpt_repair_requires_anchor_materialization(
     assert "review_response_repair" not in verdict.artifacts
 
 
+_DROP_SOURCE = "artifact with needle in it"
+
+
+def _mistyped_anchor_ids(anchor_id: str) -> dict[str, str]:
+    digest = anchor_id.removeprefix("sha256:")
+    flipped = "0" if digest[-1] != "0" else "1"
+    return {
+        "substituted": "sha256:" + digest[:-1] + flipped,
+        "dropped": "sha256:" + digest[:-1],
+        "inserted": "sha256:" + digest + "0",
+    }
+
+
+def _anchor_evidence(anchor_id: str) -> dict:
+    return {
+        "source_id": "artifact",
+        "kind": "source_quote",
+        "location": f"anchor:{anchor_id}",
+        "excerpt": "needle",
+    }
+
+
+def _drop_policy(**overrides) -> ReviewResponseRepairPolicy:
+    values = {
+        "materialize_source_anchors": True,
+        "require_source_anchors": True,
+        "derive_decision_from_criterion_results": True,
+        "drop_unresolved_source_anchor_evidence": True,
+    }
+    values.update(overrides)
+    return ReviewResponseRepairPolicy(**values)
+
+
+@pytest.mark.parametrize("mistype", ["substituted", "dropped", "inserted"])
+def test_unresolved_anchor_beside_catalog_evidence_is_dropped_when_enabled(
+    tmp_path: Path,
+    mistype: str,
+):
+    anchor = _source_anchors("artifact", _DROP_SOURCE, max_chars=512)[0]
+    bad = _mistyped_anchor_ids(anchor.anchor_id)[mistype]
+    payload = _response(
+        decision="revise",
+        reasoning="The criterion is violated by the cited blocker.",
+        findings=[_finding(
+            criterion_id="criterion.one",
+            evidence=[_anchor_evidence(bad), _anchor_evidence(anchor.anchor_id)],
+        )],
+        criterion_results=[_criterion_result(
+            outcome="violated",
+            evidence=[_anchor_evidence(anchor.anchor_id), _anchor_evidence(bad)],
+        )],
+    )
+    corpus = Corpus(tmp_path)
+    verdict = review(
+        _DROP_SOURCE.encode(),
+        _make_rubric(required_criteria=("criterion.one",)),
+        backend=StubBackend(json.dumps(payload)),
+        corpus=corpus,
+        response_repair_policy=_drop_policy(),
+    )
+
+    assert verdict.decision == "revise"
+    kept = [
+        *verdict.findings[0].evidence,
+        *verdict.criterion_results[0].evidence,
+    ]
+    assert len(kept) == 2
+    for evidence in kept:
+        assert evidence.source_id == "artifact"
+        assert evidence.location == f"chars:0-{len(_DROP_SOURCE)}"
+        assert evidence.excerpt == _DROP_SOURCE
+    report = json.loads(corpus.get_artifact(
+        verdict.artifacts["review_response_repair"]
+    ))
+    assert report["policy"]["drop_unresolved_source_anchor_evidence"] is True
+    drops = [
+        action
+        for action in report["actions"]
+        if action["operation"] == "drop_unresolved_source_anchor_evidence"
+    ]
+    assert drops == [
+        {
+            "operation": "drop_unresolved_source_anchor_evidence",
+            "path": path,
+            "before": {
+                "location_sha256": _text_hash(f"anchor:{bad}"),
+                "excerpt_sha256": _text_hash("needle"),
+            },
+            "remaining_materialized_evidence": 1,
+        }
+        for path in (
+            "findings[0].evidence[0]",
+            "criterion_results[0].evidence[1]",
+        )
+    ]
+    assert [
+        action["path"]
+        for action in report["actions"]
+        if action["operation"] == "materialize_source_anchor"
+    ] == ["findings[0].evidence[1]", "criterion_results[0].evidence[0]"]
+    assert not any(
+        action["operation"] == "derive_decision_from_criterion_results"
+        for action in report["actions"]
+    )
+
+
+@pytest.mark.parametrize("mistype", ["substituted", "dropped", "inserted"])
+def test_container_without_catalog_evidence_still_fails_closed(
+    tmp_path: Path,
+    mistype: str,
+):
+    anchor = _source_anchors("artifact", _DROP_SOURCE, max_chars=512)[0]
+    bad = _mistyped_anchor_ids(anchor.anchor_id)[mistype]
+    payload = _response(
+        decision="revise",
+        reasoning="The criterion is violated by the cited blocker.",
+        findings=[_finding(
+            criterion_id="criterion.one",
+            evidence=[_anchor_evidence(bad), _anchor_evidence(bad)],
+        )],
+        criterion_results=[_criterion_result(
+            outcome="violated",
+            evidence=[_anchor_evidence(anchor.anchor_id), _anchor_evidence(bad)],
+        )],
+    )
+    corpus = Corpus(tmp_path)
+    verdict = review(
+        _DROP_SOURCE.encode(),
+        _make_rubric(required_criteria=("criterion.one",)),
+        backend=StubBackend(json.dumps(payload)),
+        corpus=corpus,
+        response_repair_policy=_drop_policy(),
+    )
+
+    assert verdict.decision == "inconclusive"
+    assert (
+        "findings[0].evidence[0].location: unresolved deterministic source anchor"
+        in verdict.reasoning
+    )
+    # The rejected response's audit still records what was canonicalized: the
+    # criterion result lost its unresolved item, the finding lost nothing.
+    report = json.loads(corpus.get_artifact(
+        verdict.artifacts["review_response_repair"]
+    ))
+    assert [
+        action["path"]
+        for action in report["actions"]
+        if action["operation"] == "drop_unresolved_source_anchor_evidence"
+    ] == ["criterion_results[0].evidence[1]"]
+
+
+def test_unresolved_anchor_drop_is_off_by_default(tmp_path: Path):
+    anchor = _source_anchors("artifact", _DROP_SOURCE, max_chars=512)[0]
+    bad = _mistyped_anchor_ids(anchor.anchor_id)["substituted"]
+    payload = _response(
+        decision="revise",
+        findings=[_finding(
+            evidence=[_anchor_evidence(anchor.anchor_id), _anchor_evidence(bad)],
+        )],
+    )
+    assert ReviewResponseRepairPolicy().drop_unresolved_source_anchor_evidence is (
+        False
+    )
+    verdict = review(
+        _DROP_SOURCE.encode(),
+        _make_rubric(),
+        backend=StubBackend(json.dumps(payload)),
+        corpus=Corpus(tmp_path),
+        response_repair_policy=_drop_policy(
+            drop_unresolved_source_anchor_evidence=False,
+        ),
+    )
+
+    assert verdict.decision == "inconclusive"
+    assert (
+        "findings[0].evidence[1].location: unresolved deterministic source anchor"
+        in verdict.reasoning
+    )
+
+
+def test_unresolved_anchor_drop_does_not_touch_other_machine_references(
+    tmp_path: Path,
+):
+    anchor = _source_anchors("artifact", _DROP_SOURCE, max_chars=512)[0]
+    payload = _response(
+        decision="revise",
+        findings=[_finding(evidence=[
+            _anchor_evidence(anchor.anchor_id),
+            {
+                "source_id": "artifact",
+                "kind": "source_quote",
+                "location": "json:$.missing",
+                "excerpt": "needle",
+            },
+        ])],
+    )
+    verdict = review(
+        _DROP_SOURCE.encode(),
+        _make_rubric(),
+        backend=StubBackend(json.dumps(payload)),
+        corpus=Corpus(tmp_path),
+        response_repair_policy=_drop_policy(
+            require_source_anchors=False,
+            materialize_json_paths=True,
+        ),
+    )
+
+    assert verdict.decision == "inconclusive"
+    assert "unresolved deterministic JSON path" in verdict.reasoning
+
+
+def test_unresolved_anchor_drop_is_idempotent_and_inert_without_catalog():
+    anchor = _source_anchors("artifact", _DROP_SOURCE, max_chars=512)[0]
+    bad = _mistyped_anchor_ids(anchor.anchor_id)["substituted"]
+    payload = _response(
+        decision="revise",
+        findings=[_finding(
+            evidence=[_anchor_evidence(anchor.anchor_id), _anchor_evidence(bad)],
+        )],
+    )
+    kwargs = {
+        "rubric": _make_rubric(),
+        "trusted_sources": {"artifact": _DROP_SOURCE},
+        "anchors": (anchor,),
+        "policy": _drop_policy(),
+    }
+    first = _canonicalize_review_response(
+        payload, raw_response=json.dumps(payload), **kwargs
+    )
+    assert first.report is not None
+    assert len(first.payload["findings"][0]["evidence"]) == 1
+    assert payload["findings"][0]["evidence"][1]["location"] == f"anchor:{bad}"
+    second = _canonicalize_review_response(
+        first.payload, raw_response=json.dumps(first.payload), **kwargs
+    )
+    assert second.payload == first.payload
+    assert second.report is None
+
+    no_catalog = _canonicalize_review_response(
+        payload,
+        raw_response=json.dumps(payload),
+        **{**kwargs, "policy": _drop_policy(
+            materialize_source_anchors=False,
+            require_source_anchors=False,
+        )},
+    )
+    assert no_catalog.payload["findings"][0]["evidence"] == (
+        payload["findings"][0]["evidence"]
+    )
+
+
 def test_distinct_retained_source_is_appended_as_anchor_catalog(tmp_path: Path):
     retained = "retained evidence source"
     anchor = _source_anchors("artifact", retained, max_chars=512)[0]
@@ -1898,6 +2149,7 @@ def test_oversized_anchor_render_degrades_policy_without_protocol_switch(
         "require_source_anchors": False,
         "derive_decision_from_criterion_results": False,
         "recover_fully_satisfied_revise_to_pass": False,
+        "drop_unresolved_source_anchor_evidence": False,
         "source_anchor_chars": 512,
     }
     assert degradation["effective_response_repair_policy"] == effective
