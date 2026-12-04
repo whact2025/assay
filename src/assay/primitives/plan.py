@@ -1259,26 +1259,58 @@ class RequirementRefRepair(NamedTuple):
 
 def _code_span_markup(
     text: str,
-) -> tuple[tuple[tuple[int, int], ...], frozenset[int], int]:
-    """Return single-backtick code spans, their deletable markup and a limit.
+) -> tuple[
+    tuple[tuple[int, int], ...],
+    frozenset[int],
+    tuple[tuple[int, int], ...],
+    int,
+]:
+    """Return code spans, their deletable markup, opaque spans and a limit.
 
-    Spans are ``(opening, end)`` with ``end`` one past the closing backtick.
-    Deletable positions are every backtick and every double quote inside a
-    span; the repair predicate does not read them, it deletes whole pairs
-    only (``_is_markup_only_deletion``). ``limit`` is the first backtick this
-    parser does not interpret (one after a backslash, one next to another
-    backtick as in fences and multi-backtick spans, or one left unpaired), or
-    ``len(text)``; spans and deletable positions cover only the text before
-    it.
+    Backticks are read left to right as maximal runs. Spans are single-
+    backtick code spans ``(opening, end)`` with ``end`` one past the closing
+    backtick. A run of two or more backticks opens an opaque span (a fence
+    or a multi-backtick span) that closes at the next run of exactly the
+    same length; it is returned as ``(opening, end)`` and pairing resumes
+    after it. Deletable positions are every backtick and every double quote
+    inside a single-backtick span; the repair predicate does not read them,
+    it deletes whole pairs only (``_is_markup_only_deletion``). ``limit`` is
+    the first backtick this parser does not interpret (a run after a
+    backslash, a run of two or more with no closer of the same length or
+    whose closer follows a backslash, a run of two or more inside an open
+    single-backtick span, or a single backtick left unpaired), or
+    ``len(text)``; spans, opaque spans and deletable positions cover only
+    the text before it.
     """
-    ticks = [index for index, char in enumerate(text) if char == "`"]
+    runs = [(match.start(), match.end()) for match in re.finditer("`+", text)]
     limit = len(text)
-    for index in ticks:
-        before = text[index - 1] if index else ""
-        if before in ("\\", "`") or text[index + 1:index + 2] == "`":
-            limit = index
+    ticks: list[int] = []
+    opaque: list[tuple[int, int]] = []
+    index = 0
+    while index < len(runs):
+        start, end = runs[index]
+        if start and text[start - 1] == "\\":
+            limit = start
             break
-    ticks = [index for index in ticks if index < limit]
+        if end - start == 1:
+            ticks.append(start)
+            index += 1
+            continue
+        if len(ticks) % 2:
+            limit = start
+            break
+        closer = next(
+            (
+                later for later in range(index + 1, len(runs))
+                if runs[later][1] - runs[later][0] == end - start
+            ),
+            None,
+        )
+        if closer is None or text[runs[closer][0] - 1] == "\\":
+            limit = start
+            break
+        opaque.append((start, runs[closer][1]))
+        index = closer + 1
     if len(ticks) % 2:
         limit = ticks.pop()
     spans = tuple(
@@ -1290,7 +1322,7 @@ def _code_span_markup(
         deletable.update(
             index for index in range(opening + 1, end - 1) if text[index] == '"'
         )
-    return spans, frozenset(deletable), limit
+    return spans, frozenset(deletable), tuple(opaque), limit
 
 
 # Alignment steps one markup-only repair may spend before it gives up and
@@ -1379,10 +1411,14 @@ def markup_only_requirement_repair(
     pairs inside code spans deleted and nothing else changed, so double
     quotes outside code spans must be copied. Every alignment of the pairs
     is tried, so every such span counts, and exactly one match across all
-    sources is required. A placement that reaches backtick markup the parser
-    does not interpret (a fence, a multi-backtick span, an escaped or
-    unpaired backtick, and all text after it) counts as a match and fails
-    closed, as does any backslash in the reference or the span. The work is
+    sources is required. Backticks are read as maximal runs: a run of two or
+    more (a fence or a multi-backtick span) is opaque up to the next run of
+    exactly the same length, and single-backtick pairing resumes after it.
+    A placement that overlaps an opaque span, or reaches backtick markup the
+    parser does not interpret (a run of two or more with no closer of the
+    same length, an escaped or unpaired backtick, and all text after it),
+    counts as a match and fails closed, as does any backslash in the
+    reference or the span. The work is
     bounded: a call that needs more than a fixed number of alignment steps
     (one million) returns None.
     """
@@ -1397,15 +1433,15 @@ def markup_only_requirement_repair(
         return None
 
     # Every placement of the markup-free reference is a possible match; one
-    # that reaches uninterpreted markup counts toward uniqueness and then
-    # fails closed.
+    # that overlaps an opaque span or reaches uninterpreted markup counts
+    # toward uniqueness and then fails closed.
     texts = dict(sources)
     matches: set[tuple[str, int, int]] = set()
     budget = [_MARKUP_REPAIR_STEP_LIMIT]
     for source_id, source_text in sources:
         kept = [i for i, char in enumerate(source_text) if char not in '`"']
         projection = "".join(source_text[i] for i in kept)
-        spans, _, limit = _code_span_markup(source_text)
+        spans, _, opaque, limit = _code_span_markup(source_text)
         found = projection.find(needle)
         while found >= 0:
             first = kept[found]
@@ -1416,7 +1452,10 @@ def markup_only_requirement_repair(
             high = last
             while high < len(source_text) and source_text[high] in '`"':
                 high += 1
-            if high > limit:
+            if high > limit or any(
+                low < opaque_end and opaque_start < high
+                for opaque_start, opaque_end in opaque
+            ):
                 matches.add((source_id, -1, first))
             else:
                 for start in range(low, first + 1):

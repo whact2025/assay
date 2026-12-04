@@ -2866,10 +2866,10 @@ def test_markup_only_repair_rejects_everything_but_whole_markup_loss(
     "intent",
     [
         'Keep \\`raw\\` text and `"key"` here.',
-        'Keep ``raw`` text and `"key"` here.',
+        'Keep ``raw text and `"key"` here.',
         'Keep `raw text and `"key"` here.',
     ],
-    ids=["escaped_backtick", "double_backtick", "unbalanced_backtick"],
+    ids=["escaped_backtick", "unclosed_double_backtick", "unbalanced_backtick"],
 )
 def test_markup_only_repair_fails_closed_on_unsupported_source_markup(
     intent: str,
@@ -3149,14 +3149,81 @@ def test_markup_only_repair_ignores_unsupported_markup_after_the_span(
 
 
 @pytest.mark.parametrize(
+    ("intent", "requirement_ref", "span"),
+    [
+        (
+            "Example: ```code``` end. Run `tool --x` first.",
+            "Run tool --x first.",
+            "Run `tool --x` first.",
+        ),
+        (
+            "Use ``a`b`` early.\n```\nx ` y\n```\nThen run `tool --x` and "
+            "`--y` later.",
+            "Then run tool --x and --y later.",
+            "Then run `tool --x` and `--y` later.",
+        ),
+        (
+            "Use ``a`b`` early. Then run `tool --x` and `\"y\"` later.",
+            "Then run `tool --x` and y later.",
+            "Then run `tool --x` and `\"y\"` later.",
+        ),
+        (
+            'Keep ``raw`` text and `"key"` here.',
+            "text and key here",
+            'text and `"key"` here',
+        ),
+    ],
+    ids=[
+        "fence_before",
+        "pairs_after_spans",
+        "code_quotes_after_span",
+        "double_backtick_before",
+    ],
+)
+def test_markup_only_repair_resumes_pairing_after_an_opaque_span(
+    intent: str, requirement_ref: str, span: str,
+):
+    spec = _make_spec(intent)
+    repair = markup_only_requirement_repair(requirement_ref, root_spec=spec)
+
+    assert repair is not None
+    source = dict(_root_requirement_sources(spec))["intent"]
+    assert repair.span == span
+    assert source[repair.start:repair.end] == span
+
+
+@pytest.mark.parametrize(
     ("intent", "requirement_ref"),
     [
-        ("Example: ```code``` end. Run `tool --x` first.", "Run tool --x first."),
         ("A stray ` early. Run `tool --x` first.", "Run tool --x first."),
         ("Run `tool --x` ```code``` end.", "Run tool --x code end."),
         ("Run `tool --x````code``` end.", "Run tool --x"),
+        ("Example: ```code`` end. Run `tool --x` first.", "Run tool --x first."),
+        ("Example: ``code``` end. Run `tool --x` first.", "Run tool --x first."),
+        ("Example: ```code end. Run `tool --x` first.", "Run tool --x first."),
+        (
+            "Example: ``code\\`` end. Run `tool --x` first.",
+            "Run tool --x first.",
+        ),
+        (
+            "Example: ``code`` and ` stray. Run `tool --x` first.",
+            "Run tool --x first.",
+        ),
+        ("Set ``say `hi` now`` or say `hi` now.", "say hi now"),
+        ("Run `tool ``x`` now` first.", "Run tool x now first."),
     ],
-    ids=["fence_before", "odd_backtick_before", "fence_inside", "touches_fence"],
+    ids=[
+        "odd_backtick_before",
+        "fence_inside",
+        "touches_fence",
+        "unequal_runs",
+        "unequal_runs_shorter_first",
+        "unclosed_run",
+        "escaped_closer",
+        "odd_backtick_after_span",
+        "rival_inside_span",
+        "run_inside_single_span",
+    ],
 )
 def test_markup_only_repair_fails_closed_at_or_after_unsupported_markup(
     intent: str, requirement_ref: str,

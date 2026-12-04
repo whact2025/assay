@@ -1318,11 +1318,19 @@ steps returns `None`. It returns the canonical quotation, its source id and
 end-exclusive offsets in the whitespace-normalized root catalog, or `None`.
 Ambiguous spans, changed wording/case or punctuation, quotes lost outside a
 code span, added or partial delimiters, any backslash in the reference or span,
-and a placement that reaches backtick markup the parser does not interpret (a
-fence, a multi-backtick span, an escaped or unpaired backtick, or any text
-after one in the same source) receive no hint; such markup later in the source
-does not suppress a hint for an earlier span, unless the reference's wording
-occurs again at or after it, which counts as a second match.
+a placement that overlaps an opaque span, and a placement that reaches backtick
+markup the parser does not interpret (a run of two or more backticks with no
+closer of the same length, an escaped or unpaired backtick, or any text after
+one in the same source) receive no hint. Backticks are read as maximal runs: a
+run of two or more (a fence or a multi-backtick span) is opaque up to the next
+run of exactly the same length, nothing inside it is deleted, and
+single-backtick pairing resumes after it. A placement that overlaps an opaque
+span still counts toward uniqueness, so wording repeated inside one is a second
+match. Uninterpreted markup later in the source does not suppress a hint for an
+earlier span, unless the reference's wording occurs again at or after it, which
+counts as a second match. Policy change: before opaque spans, the first fence
+or multi-backtick span in a source ended interpretation, and no placement at or
+after it received a hint.
 Only `requirement_refs` may change during the existing bounded source-linkage
 correction. Within `plan`, the corrected candidate must pass the unchanged
 exact-source gate and normal Critic/Judge review; no root text is rewritten

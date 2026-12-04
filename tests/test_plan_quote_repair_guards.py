@@ -113,7 +113,8 @@ def test_quote_hint_rejects_matching_spans_in_different_root_sources(
         ("`foobar` and `baz`", "bar and baz"),
         ("`foobar` and `baz`", "foobar and ba"),
         (r"\`outside Persist `cache` safely.", _OMITTED),
-        ("``outside`` Persist `cache` safely.", _OMITTED),
+        ("``outside Persist `cache` safely.", _OMITTED),
+        ("``outside``` Persist `cache` safely.", _OMITTED),
     ],
 )
 def test_quote_hint_does_not_infer_or_reinterpret_delimiters(
