@@ -36,7 +36,13 @@ from assay.primitives.review import (
     review,
 )
 
-from .test_review import ChunkingBackend, _finding, _make_rubric, _response
+from .test_review import (
+    ChunkingBackend,
+    StubBackend,
+    _finding,
+    _make_rubric,
+    _response,
+)
 
 review_module = importlib.import_module("assay.primitives.review")
 
@@ -2550,3 +2556,301 @@ def test_aggregate_budget_applies_across_hierarchical_levels(
     schemas = [json.loads(item.user)["schema_version"] for item in backend.invocations]
     assert "assay.review.reduce-map.v1" in schemas
     assert "assay.review.reduce.v1" not in schemas
+
+
+# Contained retained artifact: counted once in the size gate --------------------
+
+
+def _quoted_lines(chars: int) -> str:
+    """Text with quotes, a backslash and newlines, so its JSON literal differs."""
+
+    line = '{"path": "a\\b", "note": "' + "x" * 160 + '"}\n'
+    return (line * (chars // len(line) + 1))[:chars]
+
+
+def _json_envelope(artifact: str, **extra: str) -> str:
+    return json.dumps(
+        {"artifact": {"source_id": "artifact", "text": artifact}, **extra},
+        ensure_ascii=False,
+        sort_keys=True,
+        indent=2,
+    )
+
+
+def _full_sum_gate(sources) -> bool:
+    return any(len(source.text) > _MAX_ARTIFACT_CHARS for source in sources) or sum(
+        len(source.text) for source in sources
+    ) > _MAX_ARTIFACT_CHARS
+
+
+def _gate(
+    prompt_text: str,
+    *,
+    context: dict[str, str] | None = None,
+    evidence: dict[str, str] | None = None,
+) -> bool:
+    return review_module._requires_chunk_protocol(
+        review_module._review_sources(
+            artifact_text=prompt_text,
+            context=context,
+            evidence_source_texts=evidence,
+            required_source_ids=("artifact",),
+        )
+    )
+
+
+def _pass_backend() -> StubBackend:
+    return StubBackend(json.dumps(_response()))
+
+
+def test_json_literal_contained_artifact_is_counted_once():
+    artifact = _quoted_lines(110_000)
+    envelope = _json_envelope(artifact, h="x")
+    assert artifact not in envelope
+    assert len(envelope) <= _MAX_ARTIFACT_CHARS
+    assert len(artifact) + len(envelope) > _MAX_ARTIFACT_CHARS
+
+    assert _gate(envelope, evidence={"artifact": artifact}) is False
+
+
+def test_raw_contained_artifact_is_counted_once():
+    artifact = "x" * 100_000
+    envelope = "HEAD\n" + artifact + "\nTAIL"
+    assert json.dumps(artifact, ensure_ascii=False) not in envelope
+    assert len(artifact) + len(envelope) > _MAX_ARTIFACT_CHARS
+
+    assert _gate(envelope, evidence={"artifact": artifact}) is False
+
+
+def test_envelope_without_the_exact_artifact_counts_both():
+    artifact = _quoted_lines(110_000)
+    changed = artifact[:500] + "y" + artifact[501:]
+    assert changed != artifact
+    envelope = _json_envelope(changed, h="x")
+
+    assert _gate(envelope, evidence={"artifact": artifact}) is True
+
+
+def test_oversized_envelope_is_not_searched():
+    assert review_module._contained_artifact_chars(
+        artifact_text="a",
+        prompt_envelope_text="a" * (_MAX_ARTIFACT_CHARS + 1),
+    ) == 0
+    assert review_module._contained_artifact_chars(
+        artifact_text="a",
+        prompt_envelope_text="a" * _MAX_ARTIFACT_CHARS,
+    ) == 1
+    assert review_module._contained_artifact_chars(
+        artifact_text="a", prompt_envelope_text=None,
+    ) == 0
+
+
+def _parity_case(case: str) -> tuple[str, dict[str, str], dict[str, str] | None]:
+    big = _quoted_lines(120_000)
+    cases: dict[str, tuple[str, dict[str, str], dict[str, str] | None]] = {
+        "no-evidence-artifact": ("x" * 150_000, {"a": "y" * 60_000}, None),
+        "evidence-artifact-equals-prompt": (
+            big, {"c": big[:90_000]}, {"artifact": big},
+        ),
+        "context-sum-at-limit": (
+            "x" * 100_000, {"a": "y" * 50_000, "b": "z" * 50_000}, None,
+        ),
+        "context-sum-over-limit": (
+            "x" * 100_000, {"a": "y" * 50_000, "b": "z" * 50_001}, None,
+        ),
+        "context-contains-artifact": (
+            big[:100_000], {"wrap": _json_envelope(big[:100_000])}, None,
+        ),
+        "envelope-not-containing-artifact": (
+            _json_envelope(big[:100_000]), {}, {"artifact": big[:100_000][::-1]},
+        ),
+        "oversized-artifact": (
+            "x" * 1_000, {}, {"artifact": "y" * (_MAX_ARTIFACT_CHARS + 1)},
+        ),
+    }
+    return cases[case]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no-evidence-artifact",
+        "evidence-artifact-equals-prompt",
+        "context-sum-at-limit",
+        "context-sum-over-limit",
+        "context-contains-artifact",
+        "envelope-not-containing-artifact",
+        "oversized-artifact",
+    ],
+)
+def test_gate_without_a_containing_envelope_matches_the_full_sum(case: str):
+    prompt_text, context, evidence = _parity_case(case)
+    sources = review_module._review_sources(
+        artifact_text=prompt_text,
+        context=context,
+        evidence_source_texts=evidence,
+        required_source_ids=("artifact",),
+    )
+
+    assert review_module._requires_chunk_protocol(sources) is _full_sum_gate(sources)
+
+
+def test_evidence_source_named_like_the_envelope_is_counted_in_full():
+    artifact = _quoted_lines(110_000)
+    impostor = _json_envelope(artifact, h="x")
+    sources = review_module._review_sources(
+        artifact_text=artifact,
+        context=None,
+        evidence_source_texts={"harness:prompt_envelope": impostor},
+        required_source_ids=("artifact",),
+    )
+    envelope = {source.source_id: source for source in sources}[
+        "harness:prompt_envelope"
+    ]
+    assert envelope.evidence_addressable is True
+
+    assert review_module._requires_chunk_protocol(sources) is True
+
+
+def test_review_routes_a_contained_artifact_through_one_prompt(tmp_path: Path):
+    artifact = _quoted_lines(105_000)
+    envelope = _json_envelope(artifact, h="x")
+    assert len(artifact) + len(envelope) > _MAX_ARTIFACT_CHARS
+    backend = _pass_backend()
+
+    verdict = review(
+        b"raw artifact bytes",
+        _make_rubric(),
+        backend=backend,
+        corpus=Corpus(tmp_path / "contained"),
+        prompt_artifact_text=envelope,
+        evidence_source_texts={"artifact": artifact},
+    )
+
+    assert len(backend.invocations) == 1
+    assert json.dumps(envelope, ensure_ascii=False) in backend.invocations[0].user
+    assert "review_source_manifest" not in verdict.artifacts
+    assert verdict.decision == "pass"
+
+    changed = artifact[:500] + "y" + artifact[501:]
+    chunk_backend = ChunkingBackend()
+    chunked = review(
+        b"raw artifact bytes",
+        _make_rubric(),
+        backend=chunk_backend,
+        corpus=Corpus(tmp_path / "not-contained"),
+        prompt_artifact_text=_json_envelope(changed, h="x"),
+        evidence_source_texts={"artifact": artifact},
+    )
+    assert "review_source_manifest" in chunked.artifacts
+    assert len(chunk_backend.invocations) > 1
+
+
+def test_contained_artifact_still_meets_the_rendered_prompt_guard(tmp_path: Path):
+    artifact = _quoted_lines(105_000)
+    envelope = _json_envelope(artifact, h="x")
+    assert _gate(envelope, evidence={"artifact": artifact}) is False
+    corpus = Corpus(tmp_path)
+    backend = ChunkingBackend()
+
+    verdict = review(
+        b"raw artifact bytes",
+        _make_rubric(system_prompt="Review under review_v2.\n" + "r" * 95_000),
+        backend=backend,
+        corpus=corpus,
+        prompt_artifact_text=envelope,
+        evidence_source_texts={"artifact": artifact},
+        response_repair_policy=ReviewResponseRepairPolicy(
+            repair_unique_json_quote_escaped_excerpt_char_spans=True,
+        ),
+    )
+
+    assert "review_source_manifest" in verdict.artifacts
+    rubric_artifact = json.loads(corpus.get_artifact(verdict.rubric_ref))
+    assert rubric_artifact["response_repair_degradation"]["reason"] == (
+        "rendered_prompt_requires_chunk_protocol"
+    )
+
+
+def test_contained_artifact_drops_optional_anchors_that_overflow(tmp_path: Path):
+    artifact = _quoted_lines(105_000)
+    envelope = _json_envelope(artifact, h="x")
+    corpus = Corpus(tmp_path)
+    backend = _pass_backend()
+
+    verdict = review(
+        b"raw artifact bytes",
+        _make_rubric(),
+        backend=backend,
+        corpus=corpus,
+        prompt_artifact_text=envelope,
+        evidence_source_texts={"artifact": artifact},
+        response_repair_policy=ReviewResponseRepairPolicy(
+            materialize_source_anchors=True,
+        ),
+    )
+
+    assert len(backend.invocations) == 1
+    assert "review_source_manifest" not in verdict.artifacts
+    rendered = json.loads(corpus.get_artifact(verdict.rendered_prompt_ref))
+    degradation = rendered["response_repair_degradation"]
+    assert degradation["reason"] == "anchor_render_limit_exceeded"
+    assert degradation["requested_anchor_render_chars"] > _MAX_ARTIFACT_CHARS
+    assert degradation["effective_rendered_chars"] <= _MAX_ARTIFACT_CHARS
+    invocation = backend.invocations[0]
+    assert len(invocation.system) + len(invocation.user) <= _MAX_ARTIFACT_CHARS
+
+
+def test_small_envelope_review_bytes_match_the_full_sum_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    artifact = _quoted_lines(20_000)
+    envelope = _json_envelope(artifact, h="x")
+
+    def run(root: Path) -> tuple[list[tuple[str, str]], bytes, bytes]:
+        corpus = Corpus(root)
+        backend = _pass_backend()
+        verdict = review(
+            b"raw artifact bytes",
+            _make_rubric(),
+            backend=backend,
+            corpus=corpus,
+            prompt_artifact_text=envelope,
+            evidence_source_texts={"artifact": artifact},
+            response_repair_policy=ReviewResponseRepairPolicy(
+                materialize_source_anchors=True,
+                repair_unique_json_quote_escaped_excerpt_char_spans=True,
+            ),
+        )
+        assert verdict.rendered_prompt_ref is not None
+        return (
+            [(item.system, item.user) for item in backend.invocations],
+            corpus.get_artifact(verdict.rubric_ref),
+            corpus.get_artifact(verdict.rendered_prompt_ref),
+        )
+
+    built = run(tmp_path / "built")
+    monkeypatch.setattr(
+        review_module, "_contained_artifact_chars", lambda **_: 0,
+    )
+    full_sum = run(tmp_path / "full-sum")
+
+    assert len(built[0]) == 1
+    assert built == full_sum
+
+
+@pytest.mark.parametrize(
+    ("prior_chars", "expected"), [(50_000, False), (50_001, True)],
+)
+def test_contained_artifact_boundary_is_strictly_above_the_limit(
+    prior_chars: int, expected: bool,
+):
+    artifact = "x" * 100_000
+    envelope = "H" * 50_000 + artifact
+    assert len(envelope) == 150_000
+
+    assert _gate(
+        envelope,
+        evidence={"artifact": artifact, "prior:one": "p" * prior_chars},
+    ) is expected

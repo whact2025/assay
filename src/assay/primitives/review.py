@@ -1093,11 +1093,57 @@ def _source_anchors(
     return tuple(anchors)
 
 
-def _requires_chunk_protocol(sources: tuple[_ReviewSource, ...]) -> bool:
-    """True when one bounded prompt cannot contain all retained source text."""
+def _contained_artifact_chars(
+    *, artifact_text: str, prompt_envelope_text: str | None,
+) -> int:
+    """Return the retained artifact's length when the envelope already shows it.
 
-    return any(len(source.text) > _MAX_ARTIFACT_CHARS for source in sources) or sum(
-        len(source.text) for source in sources
+    Size admission counts every retained source. A distinct prompt envelope
+    that holds the retained artifact verbatim, as its exact text or as its
+    exact JSON string literal (the form a JSON envelope embeds), already
+    carries at least that many characters, so the artifact is counted once,
+    through the envelope. Any other envelope is counted in full beside the
+    artifact. An envelope above ``_MAX_ARTIFACT_CHARS`` is not searched: it
+    selects the chunk protocol by itself, which also bounds each search.
+    """
+
+    if (
+        prompt_envelope_text is None
+        or len(prompt_envelope_text) > _MAX_ARTIFACT_CHARS
+        or len(artifact_text) > len(prompt_envelope_text)
+    ):
+        return 0
+    if artifact_text in prompt_envelope_text or json.dumps(
+        artifact_text, ensure_ascii=False,
+    ) in prompt_envelope_text:
+        return len(artifact_text)
+    return 0
+
+
+def _requires_chunk_protocol(sources: tuple[_ReviewSource, ...]) -> bool:
+    """True when one bounded prompt cannot contain all retained source text.
+
+    A retained artifact that the distinct, non-evidentiary prompt envelope
+    shows verbatim is counted once (``_contained_artifact_chars``).
+    """
+
+    by_id = {source.source_id: source for source in sources}
+    artifact = by_id.get("artifact")
+    envelope = by_id.get("harness:prompt_envelope")
+    contained_chars = (
+        _contained_artifact_chars(
+            artifact_text=artifact.text,
+            prompt_envelope_text=(
+                envelope.text
+                if envelope is not None and not envelope.evidence_addressable
+                else None
+            ),
+        )
+        if artifact is not None
+        else 0
+    )
+    return any(len(source.text) > _MAX_ARTIFACT_CHARS for source in sources) or (
+        sum(len(source.text) for source in sources) - contained_chars
     ) > _MAX_ARTIFACT_CHARS
 
 
