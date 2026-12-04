@@ -2931,6 +2931,7 @@ def plan(
     max_candidate_validation_repairs: int = 0,
     review_fn: Callable[..., Verdict] = review,
     diagnostic_cost_policy: str | None = None,
+    cost_bound_admission: Callable[[Any], float | None] | None = None,
 ) -> PlanOutcome:
     """Run the bounded planning debate described in the module contract.
 
@@ -2991,7 +2992,17 @@ def plan(
     evidence retention and final source revalidation. References alone do not
     attest source verification. Callback failure or malformed context returns
     ``candidate_context_failed`` without reviewer calls or lost Planner usage.
+
+    ``cost_bound_admission`` is a consumer-owned exact-match predicate for a
+    call that carries ``usage.cost_bounds`` while no ``diagnostic_cost_policy``
+    is set. It receives ``SimpleNamespace(usage=..., completeness=...)`` and
+    returns the budget debit of an admitted call, or ``None``. An admitted call
+    is debited at that value and does not stop planning for accounting; any
+    other bounded call stops it as before. ``None`` (the default) and a set
+    ``diagnostic_cost_policy`` leave this function's behaviour unchanged.
     """
+    if cost_bound_admission is not None and not callable(cost_bound_admission):
+        raise TypeError("cost_bound_admission must be callable or None")
     if candidate_context_provider is not None and not callable(candidate_context_provider):
         raise TypeError("candidate_context_provider must be callable or None")
     if (
@@ -3107,6 +3118,21 @@ def plan(
         completeness_by_call.append(completeness)
         pricing_evidence_by_call.append(pricing_evidence)
         spent_usd = aggregate_usage().cost_usd
+        if (
+            cost_bound_admission is not None
+            and diagnostic_cost_policy is None
+            and usage.cost_bounds is not None
+        ):
+            debit = cost_bound_admission(
+                SimpleNamespace(usage=usage, completeness=completeness)
+            )
+            if (
+                type(debit) in (int, float)
+                and math.isfinite(debit)
+                and debit >= usage.cost_usd
+            ):
+                budget_spent_usd += float(debit)
+                return
         covered = cost_bounds_cover(
             SimpleNamespace(usage=usage, completeness=completeness),
             policy=diagnostic_cost_policy,

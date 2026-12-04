@@ -128,3 +128,56 @@ def test_plan_never_crosses_uncovered_diagnostic_accounting(tmp_path, mode):
     assert len(planner.invocations) == 1
     assert len(critic.invocations) == (1 if mode == "uncovered-critic" else 0)
     assert judge.invocations == []
+
+
+def _admission_plan(tmp_path, admission, *, policy=None, budget=0.01):
+    planner = BoundedScriptedBackend([json.dumps(_DAG_OK)])
+    critic = BoundedScriptedBackend([_VERDICT_PASS])
+    judge = BoundedScriptedBackend([_VERDICT_PASS])
+    outcome = plan(
+        _make_spec(), planner_backend=planner, critic_backend=critic, judge_backend=judge,
+        corpus=Corpus(tmp_path), critic_rubric=_rubric("critic"), judge_rubric=_rubric("judge"),
+        policy=PlanPolicy(max_critique_rounds=1, judge_required=True), budget_usd=budget,
+        diagnostic_cost_policy=policy, cost_bound_admission=admission,
+    )
+    return outcome, (planner, critic, judge)
+
+
+def test_cost_bound_admission_debits_admitted_bounded_calls(tmp_path):
+    seen = []
+
+    def admit(value):
+        seen.append(value)
+        return value.usage.cost_bounds.upper_bound_usd
+
+    outcome, (planner, critic, judge) = _admission_plan(tmp_path, admit)
+    assert outcome.decision == "accepted"
+    assert len(seen) == 3
+    assert all(value.usage.cost_bounds is not None for value in seen)
+    assert critic.invocations[0].budget_usd == pytest.approx(0.01 - 0.001488)
+    assert judge.invocations[0].budget_usd == pytest.approx(0.01 - 2 * 0.001488)
+    # The bound stays on the record: admission does not make accounting exact.
+    assert outcome.cost_bounds.upper_bound_usd == pytest.approx(3 * 0.001488)
+    assert not outcome.execution_completeness.cost_complete
+
+
+@pytest.mark.parametrize("debit", [None, float("nan"), -1.0, 0.0, "0.002", True])
+def test_cost_bound_admission_refusal_or_bad_debit_still_holds(tmp_path, debit):
+    outcome, (planner, critic, judge) = _admission_plan(tmp_path, lambda value: debit)
+    assert outcome.status == "accounting_incomplete"
+    assert len(planner.invocations) == 1
+    assert critic.invocations == [] and judge.invocations == []
+
+
+def test_cost_bound_admission_is_ignored_under_a_diagnostic_policy(tmp_path):
+    calls = []
+    outcome, _backends = _admission_plan(
+        tmp_path, lambda value: calls.append(value) or 1.0, policy="wrong-policy",
+    )
+    assert calls == []
+    assert outcome.status == "accounting_incomplete"
+
+
+def test_cost_bound_admission_must_be_callable(tmp_path):
+    with pytest.raises(TypeError, match="cost_bound_admission"):
+        _admission_plan(tmp_path, "not callable")
