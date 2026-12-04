@@ -354,10 +354,15 @@ returns a `RequirementRefRepair(source_id, span, start, end)` with
 end-exclusive offsets in the whitespace-normalized source; otherwise `None`.
 Every way of deleting whole pairs is tried, so a reference that two spans
 can both produce gets `None`. Double quotes outside code spans must be
-copied as they are; a reference that drops one gets `None`, and so does a
-span that reaches a fence, a multi-backtick span or an escaped or unpaired
-backtick. The search is bounded; a call that would need more than a million
-alignment steps returns `None`. It changes nothing, and `plan` still rejects
+copied as they are; a reference that drops one gets `None`. Backticks are
+read as maximal runs: a fence or multi-backtick span (a run of two or more)
+is opaque up to the next run of exactly the same length, and single-backtick
+pairing resumes after it. A span that overlaps an opaque span, or reaches an
+unclosed run, an escaped or unpaired backtick or any text after one, gets
+`None`. Policy change: earlier versions also returned `None` for every span
+after the first fence or multi-backtick span in a source. The search is
+bounded; a call that would need more than a million alignment steps returns
+`None`. It changes nothing, and `plan` still rejects
 the original reference; the conditions are listed in the
 [architecture reference](ASSAY_ARCHITECTURE.md).
 
