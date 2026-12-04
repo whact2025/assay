@@ -239,7 +239,7 @@ a value, but `Corpus.put_spec` rejects publication while it remains parked.
 | `ReadOnlySourceReference` | Stable `reference_id`, normalized relative POSIX `path`, whole-file `sha256`, and inclusive positive integer `start_line`/`end_line`; a locator, not an attestation of source verification. |
 | `Slice` | `id`, `directive`. |
 | `Tier` | `tier_id`, sibling `slices`, `depends_on`, optional `smoke_bench_config`. |
-| `TierDAG` | Ordered tuple of tiers plus `topo_order`, `all_slices`, and `parallel_conflicts`. |
+| `TierDAG` | Ordered tuple of tiers, optional `build_settings` (a tuple of compile-time build setting strings, omitted from the canonical record when empty; the consuming workflow decides which are admissible and how its gates run them), plus `topo_order`, `all_slices`, and `parallel_conflicts`. |
 
 `TierDAG.topo_order()` implements Kahn ordering and raises for unknown
 dependencies or cycles. Duplicate tier IDs also raise, but only through the
@@ -1260,7 +1260,12 @@ that gains one of its granted targets in a correction, above, and in the
 bounded repair a candidate-wide reference finding granting
 `read_only_references` on every slice.
 
-Each planner invocation advertises a strict TierDAG JSON Schema. Parsed scope
+Each planner invocation advertises a strict TierDAG JSON Schema. Its root
+holds `tiers` and `build_settings`, an array of at most eight distinct single
+tokens (`^[A-Za-z0-9_.]+$`, at most 64 characters) that the root intent names
+as compile-time build settings; it is empty when the intent names none. A
+reply without the key parses with no settings, and the review bytes carry the
+key only when it is non-empty. Parsed scope
 paths are normalized to the project execution root: a leading
 `<submodule_path or project>/` segment is removed unless the caller's
 `project_root`, an existing absolute directory, holds a directory of that
