@@ -1079,8 +1079,10 @@ degradation; required anchors fail before backend invocation instead.
 
 ### 8.3 Large-source map/reduce
 
-If any retained source exceeds 200,000 characters, their combined size does, or
-the complete rendered single-review prompt exceeds 200,000 characters, `review`
+If any retained source exceeds 200,000 characters, their combined size does
+(a retained artifact whose exact text or exact JSON string literal occurs in a
+distinct prompt envelope of at most 200,000 characters is counted once, through
+the envelope), or the complete rendered single-review prompt exceeds 200,000 characters, `review`
 switches to a bounded map/reduce protocol:
 
 1. split every source into exact, non-overlapping chunks of at most 160,000
