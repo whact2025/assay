@@ -146,6 +146,11 @@ Rules:
   `fabric-usd/crates/foo/src/lib.rs`. Read-only source references use the same
   project-root-relative convention, without changing the write scopes.
 - `verify_mode` must be one of `skip`, `build_only`, `tests`, `bench`.
+- `build_settings` (top level, beside `tiers`) lists the compile-time build
+  settings, such as Go build tags, under which the root intent explicitly
+  requires new code to be built. Copy each one as a single token exactly as
+  it appears in the root intent. Use an empty array when the root intent names
+  none; never infer one from the repository.
 - Every `blast_radius` must contain `max_files` and `languages`. Use an empty
   `languages` array when the slice inherits project-wide runner selection; use
   a non-empty ordered subset when the root Spec requires exact per-slice
@@ -303,6 +308,17 @@ def _tier_dag_response_schema() -> dict[str, object]:
         "tiers": {
             "type": "array",
             "items": tier_schema,
+        },
+        "build_settings": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.]+$",
+                "minLength": 1,
+                "maxLength": 64,
+            },
+            "maxItems": 8,
+            "uniqueItems": True,
         },
     })
 
@@ -643,6 +659,11 @@ def _parse_tier_dag(
     raw_tiers = payload.get("tiers")
     if not isinstance(raw_tiers, list):
         return None
+    raw_settings = payload.get("build_settings", [])
+    if not isinstance(raw_settings, list) or not all(
+        isinstance(setting, str) for setting in raw_settings
+    ):
+        return None
     tiers: list[Tier] = []
     for t_raw in raw_tiers:
         if not isinstance(t_raw, dict):
@@ -707,7 +728,7 @@ def _parse_tier_dag(
             )
         except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
             return None
-    dag = TierDAG(tiers=tuple(tiers))
+    dag = TierDAG(tiers=tuple(tiers), build_settings=tuple(raw_settings))
     try:
         # Reviews, candidate artifacts, and the revision handoff all persist
         # these exact UTF-8 bytes. A JSON escape such as a lone surrogate
@@ -757,7 +778,12 @@ def _serialize_tier_dag(dag: TierDAG) -> bytes:
                 ],
             }
             for t in dag.tiers
-        ]
+        ],
+        # A plan without build settings keeps its review bytes unchanged.
+        **(
+            {"build_settings": list(dag.build_settings)}
+            if dag.build_settings else {}
+        ),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
 

@@ -154,6 +154,20 @@ class Tier:
 @dataclass(frozen=True)
 class TierDAG:
     tiers: tuple[Tier, ...]
+    # Compile-time build settings (for example Go build tags) under which
+    # the root intent requires new code to be built. Assay carries them;
+    # the consuming workflow decides which are admissible and how its gates
+    # run them. Empty means none, and is omitted from the canonical record.
+    build_settings: tuple[str, ...] = field(
+        default=(),
+        metadata={"persist_optional": True, "canonical_omit_empty": True},
+    )
+
+    def __post_init__(self) -> None:
+        if type(self.build_settings) is not tuple or any(
+            type(setting) is not str for setting in self.build_settings
+        ):
+            raise TypeError("build_settings must be a tuple of str")
 
     def topo_order(self) -> list[Tier]:
         """Kahn's algorithm over ``tier_id`` -> ``depends_on``.

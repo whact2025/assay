@@ -2428,7 +2428,7 @@ def test_planner_invocation_has_strict_tier_dag_response_schema(tmp_path: Path):
     assert schema == _tier_dag_response_schema()
     assert schema is not None
     assert schema["additionalProperties"] is False
-    assert schema["required"] == ["tiers"]
+    assert schema["required"] == ["tiers", "build_settings"]
     tier_schema = schema["properties"]["tiers"]["items"]
     assert tier_schema["additionalProperties"] is False
     assert tier_schema["required"] == ["tier_id", "depends_on", "slices"]
