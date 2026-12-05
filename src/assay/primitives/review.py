@@ -85,6 +85,18 @@ _INTERMEDIATE_SCHEMA_VERSION = "assay.review.reduce-map.v1"
 _SOURCE_MANIFEST_VERSION = "assay.review-source-manifest.v2"
 _PARTIAL_RESPONSE_VERSION = "assay.review-partial-response.v1"
 _REPAIR_REPORT_VERSION = "assay.review-response-repair.v1"
+_EVIDENCE_ERRORS_VERSION = "assay.review-evidence-errors.v1"
+_EVIDENCE_ERROR_CENSUS_MAX_ENTRIES = 128
+_BOUND_LOCATION_CITATION_VERSION = "assay.review-bound-location-citation.v1"
+_BOUND_LOCATION_CATALOG_MAX_ENTRIES = 256
+_BOUND_LOCATION_MAX_CHARS = 512
+_BOUND_LOCATION_REPORT_MAX_DECLINED = 256
+_BOUND_LOCATION_OTHER_DECODED_MAX = 1024
+# Containment between an excerpt and a decoded bound text counts only when the
+# contained side holds at least this many characters once surrounding
+# whitespace is stripped.
+_BOUND_LOCATION_DECODED_MIN_CHARS = 8
+_SHA256_REF_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _CHAR_SPAN_RE = re.compile(r"(?:^|\s)chars:(\d+)-(\d+)(?:\s|$)")
 _ANCHOR_LOCATION_RE = re.compile(r"\Aanchor:(sha256:[0-9a-f]{64})\Z")
 _JSON_PATH_LOCATION_RE = re.compile(
@@ -5028,6 +5040,351 @@ def _review_chunked(
     )
 
 
+def _evidence_error_census(
+    payload: Mapping[str, Any],
+    *,
+    artifact_text: str,
+    context: Mapping[str, str] | None,
+    trusted_sources: Mapping[str, str],
+    required_sources: tuple[str, ...],
+    total_chars: int,
+    reviewed_chars: int,
+    source_elisions: Mapping[str, tuple[int, int]],
+) -> tuple[tuple[dict[str, object], ...], bool] | None:
+    """List every evidence slot the unchanged parser refuses, in parse order.
+
+    This runs only after the strict parse has already raised. It is read-only
+    and never changes which error that parse reports. Without parseable
+    coverage there is no source inventory to judge evidence against, so no
+    census is taken.
+    """
+
+    try:
+        coverage, _ = _parse_coverage(
+            payload.get("coverage"),
+            total_chars=total_chars,
+            reviewed_chars=reviewed_chars,
+            source_elisions=source_elisions,
+            required_sources=required_sources,
+        )
+    except ReviewSchemaError:
+        return None
+    entries: list[dict[str, object]] = []
+    for collection in ("findings", "criterion_results"):
+        items = payload.get(collection)
+        if not isinstance(items, list):
+            continue
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            evidence = item.get("evidence")
+            if not isinstance(evidence, list):
+                continue
+            for evidence_index, raw in enumerate(evidence):
+                path = f"{collection}[{index}].evidence[{evidence_index}]"
+                try:
+                    _parse_evidence(
+                        raw,
+                        location=path,
+                        artifact_text=artifact_text,
+                        context=context or {},
+                        trusted_sources=trusted_sources,
+                        sources_reviewed=coverage.sources_reviewed,
+                    )
+                except ReviewSchemaError as exc:
+                    if len(entries) >= _EVIDENCE_ERROR_CENSUS_MAX_ENTRIES:
+                        return tuple(entries), True
+                    finding_id = item.get("id")
+                    entries.append({
+                        "path": path,
+                        "error": str(exc),
+                        "finding_id": (
+                            finding_id
+                            if collection == "findings"
+                            and isinstance(finding_id, str)
+                            else None
+                        ),
+                        **{
+                            field: (
+                                raw[field]
+                                if isinstance(raw, dict)
+                                and isinstance(raw.get(field), str)
+                                and len(raw[field]) <= _BOUND_LOCATION_MAX_CHARS
+                                else None
+                            )
+                            for field in ("location", "source_id")
+                        },
+                    })
+    return tuple(entries), False
+
+
+@dataclass(frozen=True)
+class BoundLocationEntry:
+    """One caller-bound evidence location and the exact source bytes it names.
+
+    ``decoded`` optionally gives the text those bytes encode (for a JSON
+    string token, its value), which a reviewer may write instead of the
+    escaped bytes the source shows.
+    """
+
+    finding_id: str
+    location: str
+    excerpt: str
+    decoded: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("finding_id", "location", "excerpt"):
+            if not isinstance(getattr(self, name), str):
+                raise TypeError(f"BoundLocationEntry.{name} must be a string")
+        if self.decoded is not None and not isinstance(self.decoded, str):
+            raise TypeError("BoundLocationEntry.decoded must be a string or None")
+        if not self.finding_id:
+            raise ValueError("BoundLocationEntry.finding_id must be non-empty")
+        if not self.location or len(self.location) > _BOUND_LOCATION_MAX_CHARS:
+            raise ValueError(
+                "BoundLocationEntry.location must hold 1 to "
+                f"{_BOUND_LOCATION_MAX_CHARS} characters"
+            )
+        if not self.excerpt.strip():
+            raise ValueError("BoundLocationEntry.excerpt must be nonblank")
+
+
+@dataclass(frozen=True)
+class BoundLocationCatalog:
+    """Caller-bound locations whose excerpts review may set to exact bytes.
+
+    ``source_sha256`` names the exact artifact text the entries were bound
+    against. Each ``(finding_id, location)`` pair occurs once; the caller,
+    not this primitive, removes ambiguous bindings. ``other_decoded``
+    optionally lists the decoded text of further bound scalars of the same
+    source that have no entry here.
+    """
+
+    source_id: str
+    source_sha256: str
+    entries: tuple[BoundLocationEntry, ...]
+    other_decoded: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.other_decoded, tuple) or not all(
+            isinstance(text, str) for text in self.other_decoded
+        ):
+            raise TypeError(
+                "BoundLocationCatalog.other_decoded must be a tuple of strings"
+            )
+        if len(self.other_decoded) > _BOUND_LOCATION_OTHER_DECODED_MAX:
+            raise ValueError(
+                "BoundLocationCatalog.other_decoded must hold at most "
+                f"{_BOUND_LOCATION_OTHER_DECODED_MAX} items"
+            )
+        if self.source_id != "artifact":
+            raise ValueError("BoundLocationCatalog.source_id must be 'artifact'")
+        if (
+            not isinstance(self.source_sha256, str)
+            or _SHA256_REF_RE.fullmatch(self.source_sha256) is None
+        ):
+            raise ValueError(
+                "BoundLocationCatalog.source_sha256 must be sha256:<64 hex>"
+            )
+        if not isinstance(self.entries, tuple):
+            raise TypeError("BoundLocationCatalog.entries must be a tuple")
+        if not 1 <= len(self.entries) <= _BOUND_LOCATION_CATALOG_MAX_ENTRIES:
+            raise ValueError(
+                "BoundLocationCatalog.entries must hold 1 to "
+                f"{_BOUND_LOCATION_CATALOG_MAX_ENTRIES} items"
+            )
+        keys: set[tuple[str, str]] = set()
+        for entry in self.entries:
+            if not isinstance(entry, BoundLocationEntry):
+                raise TypeError(
+                    "BoundLocationCatalog.entries must be BoundLocationEntry"
+                )
+            key = (entry.finding_id, entry.location)
+            if key in keys:
+                raise ValueError(
+                    f"BoundLocationCatalog repeats a duplicate location {key!r}"
+                )
+            keys.add(key)
+
+
+def _relates_to_decoded_text(excerpt: str, text: str) -> bool:
+    """Return whether ``excerpt`` equals, holds, or lies within ``text``."""
+
+    if not text.strip():
+        return False
+    if excerpt == text:
+        return True
+    needle, haystack = (
+        (excerpt, text) if len(excerpt) < len(text) else (text, excerpt)
+    )
+    return (
+        len(needle.strip()) >= _BOUND_LOCATION_DECODED_MIN_CHARS
+        and needle in haystack
+    )
+
+
+def _apply_bound_location_catalog(
+    payload: Mapping[str, Any],
+    *,
+    catalog: BoundLocationCatalog,
+    artifact_text: str,
+    full_prompt_artifact: str,
+    retained_artifact_text: str | None,
+) -> tuple[Mapping[str, Any], dict[str, object]]:
+    """Set cited bound locations' excerpts to the caller-bound source bytes.
+
+    Only a finding evidence object of the exact review_v2 shape, citing the
+    catalog's source at a location bound for that finding's unique id, and
+    citing it once in that finding, is replaced. A blank excerpt, or a
+    verbatim quote of other source text, is declined and left for the
+    parser and the caller's validators to judge as they do without a
+    catalog. When the catalog carries decoded texts, an approximate excerpt
+    that equals, holds, or lies within the decoded text of a bound scalar
+    other than its own is declined too, also when it relates to its own text
+    as well. Criterion results are never touched. The returned payload is a
+    copy; ``payload`` itself is never mutated.
+    """
+
+    bound = {
+        (entry.finding_id, entry.location): entry.excerpt
+        for entry in catalog.entries
+    }
+    bound_decoded = {
+        (entry.finding_id, entry.location): entry.decoded
+        for entry in catalog.entries
+    }
+    decoded_texts = {
+        entry.decoded for entry in catalog.entries if entry.decoded is not None
+    } | set(catalog.other_decoded)
+    report: dict[str, object] = {
+        "schema_version": _BOUND_LOCATION_CITATION_VERSION,
+        "source_id": catalog.source_id,
+        "source_sha256": catalog.source_sha256,
+        "catalog_sha256": _text_hash(_canonical_json([
+            [entry.finding_id, entry.location, _text_hash(entry.excerpt)]
+            for entry in catalog.entries
+        ])),
+        "applied": False,
+        "reason": "applied",
+        "actions": [],
+        "declined": [],
+    }
+    if decoded_texts:
+        report["decoded_sha256"] = _text_hash(_canonical_json({
+            "entries": [
+                None if entry.decoded is None else _text_hash(entry.decoded)
+                for entry in catalog.entries
+            ],
+            "other_decoded": [_text_hash(text) for text in catalog.other_decoded],
+        }))
+    if (
+        artifact_text != full_prompt_artifact
+        or retained_artifact_text != artifact_text
+    ):
+        report["reason"] = "artifact_elided"
+        return payload, report
+    if _text_hash(artifact_text) != catalog.source_sha256:
+        report["reason"] = "source_digest_mismatch"
+        return payload, report
+    if any(entry.excerpt not in artifact_text for entry in catalog.entries):
+        report["reason"] = "entry_not_in_source"
+        return payload, report
+    report["applied"] = True
+
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        return payload, report
+    id_counts: dict[str, int] = {}
+    for item in findings:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            id_counts[item["id"]] = id_counts.get(item["id"], 0) + 1
+    actions: list[dict[str, object]] = []
+    declined: list[dict[str, object]] = []
+    new_payload = deepcopy(dict(payload))
+    for index, item in enumerate(new_payload["findings"]):
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        finding_id = item["id"]
+        evidence = item.get("evidence")
+        if not isinstance(evidence, list):
+            continue
+        cited = [
+            raw
+            for raw in evidence
+            if isinstance(raw, dict)
+            and set(raw) == _EVIDENCE_FIELDS
+            and all(isinstance(value, str) for value in raw.values())
+            and raw["source_id"] == catalog.source_id
+            and (finding_id, raw["location"]) in bound
+        ]
+        location_counts: dict[str, int] = {}
+        for raw in cited:
+            location_counts[raw["location"]] = (
+                location_counts.get(raw["location"], 0) + 1
+            )
+        cited_ids = {id(raw) for raw in cited}
+        for evidence_index, raw in enumerate(evidence):
+            if id(raw) not in cited_ids:
+                continue
+            location = raw["location"]
+            excerpt = raw["excerpt"]
+            target = bound[(finding_id, location)]
+            path = f"findings[{index}].evidence[{evidence_index}].excerpt"
+            reason = None
+            if id_counts[finding_id] != 1:
+                reason = "finding_id_repeated"
+            elif location_counts[location] != 1:
+                reason = "location_cited_more_than_once"
+            elif not excerpt.strip():
+                reason = "excerpt_blank"
+            if excerpt == target:
+                form = "bound_bytes"
+            elif excerpt == location:
+                form = "location_string"
+            elif excerpt in target:
+                form = "fragment_of_bound"
+            elif target in excerpt:
+                form = "contains_bound"
+            elif excerpt not in artifact_text:
+                form = "not_in_source"
+            else:
+                form = None
+                reason = reason or "excerpt_is_other_source_text"
+            if (
+                reason is None
+                and form in ("fragment_of_bound", "contains_bound", "not_in_source")
+                and any(
+                    text != bound_decoded[(finding_id, location)]
+                    and _relates_to_decoded_text(excerpt, text)
+                    for text in decoded_texts
+                )
+            ):
+                reason = "excerpt_is_other_bound_text"
+            if reason is not None:
+                if len(declined) < _BOUND_LOCATION_REPORT_MAX_DECLINED:
+                    declined.append({
+                        "path": path,
+                        "finding_id": finding_id,
+                        "location": location,
+                        "reason": reason,
+                    })
+                continue
+            raw["excerpt"] = target
+            actions.append({
+                "path": path,
+                "finding_id": finding_id,
+                "location": location,
+                "excerpt_form": form,
+                "before_sha256": _text_hash(excerpt),
+                "before_chars": len(excerpt),
+                "after_sha256": _text_hash(target),
+                "after_chars": len(target),
+            })
+    report["actions"] = actions
+    report["declined"] = declined
+    return (new_payload if actions else payload), report
+
+
 def review(
     artifact: ArtifactSource | ContentHash,
     rubric: Rubric,
@@ -5052,6 +5409,8 @@ def review(
     prior_target_source_ids: Mapping[str, str] | None = None,
     prior_target_aliases: Mapping[str, str] | None = None,
     diagnostic_cost_policy: str | None = None,
+    collect_evidence_errors: bool = False,
+    bound_location_catalog: BoundLocationCatalog | None = None,
 ) -> Verdict:
     """Review one artifact under the mandatory review_v2 contract.
 
@@ -5077,9 +5436,27 @@ def review(
     then bind a one-to-one compact vocabulary to those targets. Chunk reduction
     validates the joins and expands aliases before returning its terminal
     verdict.
+
+    ``collect_evidence_errors`` asks a single-prompt review whose response the
+    strict parser refuses to also list every evidence slot that the same
+    parser refuses, as ``Verdict.artifacts["review_evidence_errors"]``. The
+    refusal and its reason are unchanged. ``bound_location_catalog`` lets a
+    single-prompt review set the excerpt of each finding evidence item that
+    cites a caller-bound location to that location's exact source bytes
+    before the unchanged parser runs; every replacement and every declined
+    slot is recorded in ``Verdict.artifacts["review_bound_location_citation"]``.
+    The chunk protocol ignores both.
     """
 
     del log_dir  # Backend-specific logging is configured on the backend itself.
+    if type(collect_evidence_errors) is not bool:
+        raise TypeError("collect_evidence_errors must be a bool")
+    if bound_location_catalog is not None and not isinstance(
+        bound_location_catalog, BoundLocationCatalog
+    ):
+        raise TypeError(
+            "bound_location_catalog must be BoundLocationCatalog or None"
+        )
     if diagnostic_cost_policy is not None and (
         not isinstance(diagnostic_cost_policy, str) or not diagnostic_cost_policy
         or type(budget_usd) not in (int, float) or not math.isfinite(budget_usd) or budget_usd <= 0
@@ -5681,6 +6058,26 @@ def review(
             response_artifacts["review_response_repair"] = repair_ref
         if raw_response_ref is not None:
             response_artifacts["review_raw_response"] = raw_response_ref
+    if bound_location_catalog is not None:
+        payload, citation_report = _apply_bound_location_catalog(
+            payload,
+            catalog=bound_location_catalog,
+            artifact_text=artifact_text,
+            full_prompt_artifact=full_prompt_artifact,
+            retained_artifact_text=trusted_sources.get("artifact"),
+        )
+        response_artifacts["review_bound_location_citation"] = (
+            corpus.put_artifact(
+                json.dumps(
+                    citation_report,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    indent=2,
+                ).encode("utf-8"),
+                kind="review_bound_location_citations",
+                name_hint=f"{rubric.name}.json",
+            )
+        )
 
     try:
         _reject_unresolved_machine_locations(payload, response_repair_policy)
@@ -5743,6 +6140,36 @@ def review(
             )
             partial_artifacts["review_partial_response"] = partial_ref
             partial_findings = partial.findings
+        census = (
+            _evidence_error_census(
+                payload,
+                artifact_text=artifact_text,
+                context=context,
+                trusted_sources=trusted_sources,
+                required_sources=effective_single_prompt_required_source_ids,
+                total_chars=len(full_prompt_artifact),
+                reviewed_chars=reviewed_chars,
+                source_elisions=source_elisions,
+            )
+            if collect_evidence_errors
+            else None
+        )
+        if census is not None and census[0]:
+            partial_artifacts["review_evidence_errors"] = corpus.put_artifact(
+                json.dumps(
+                    {
+                        "schema_version": _EVIDENCE_ERRORS_VERSION,
+                        "validation_error": reason,
+                        "entries": list(census[0]),
+                        "truncated": census[1],
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    indent=2,
+                ).encode("utf-8"),
+                kind="review_evidence_errors",
+                name_hint=f"{rubric.name}.json",
+            )
         return Verdict(
             rubric=rubric.name,
             decision="inconclusive",
@@ -5806,6 +6233,8 @@ def review(
 
 
 __all__ = [
+    "BoundLocationCatalog",
+    "BoundLocationEntry",
     "MAX_CHUNK_RESPONSE_RETRY_BUDGET",
     "ReviewResponseRepairPolicy",
     "ReviewSchemaError",

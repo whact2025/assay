@@ -1077,6 +1077,31 @@ fail normal schema validation. When optional anchor material would overflow the
 single-review envelope, the policy degrades without anchors and records that
 degradation; required anchors fail before backend invocation instead.
 
+Two further single-prompt options are separate from the policy and inert when
+omitted. `collect_evidence_errors=True` leaves a refused response refused with
+the same reason, and also persists `assay.review-evidence-errors.v1` as
+`Verdict.artifacts["review_evidence_errors"]`: every evidence slot the same
+parser refuses, in parse order, with its path and reason (at most 128). A
+`BoundLocationCatalog` names, per finding id, locations whose exact source
+bytes the caller has bound, with the digest of the exact artifact text. Before
+parsing, a finding evidence object of the exact evidence shape that cites a
+catalog location of its own unique finding id, once in that finding, has its
+excerpt set to those bytes; the unchanged parser then runs. A blank excerpt, a
+verbatim quote of other source text, a repeated location or finding id,
+another finding's location, criterion-result evidence, an elided artifact, a
+digest mismatch, and an entry absent from the source are never replaced. An
+entry may also carry `decoded`, the text its bytes encode, and the catalog
+`other_decoded`, the decoded text of further bound scalars; when any is given,
+an excerpt other than the exact bytes or the location string that equals,
+holds, or lies within (at least 8 characters) the decoded text of a bound
+scalar other than its own is declined as `excerpt_is_other_bound_text`, also
+when it relates to its own text too. Without them nothing changes. The
+report `assay.review-bound-location-citation.v1`
+(`Verdict.artifacts["review_bound_location_citation"]`) records each
+replacement with both digests and each declined slot, and `decoded_sha256`
+when decoded texts were given. Map/reduce ignores both
+options.
+
 ### 8.3 Large-source map/reduce
 
 If any retained source exceeds 200,000 characters, their combined size does
@@ -1443,6 +1468,8 @@ review(
     response_repair_policy=None,
     chunk_chars=160000,
     chunk_response_retry_budget=0,
+    collect_evidence_errors=False,
+    bound_location_catalog=None,
 ) -> Verdict
 ```
 
