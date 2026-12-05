@@ -3482,3 +3482,954 @@ def test_review_rejects_unknown_template_placeholder(tmp_path: Path):
 )
 def test_internal_severity_normalizer_remains_fail_closed(raw, expected):
     assert _normalize_severity(raw) == expected
+
+
+# Evidence-error census and caller-bound locations ---------------------------
+
+
+def _review_primitive_module():
+    """Return the review module itself; the package re-exports its function."""
+
+    import importlib
+
+    return importlib.import_module("assay.primitives.review")
+
+
+def _evidence(excerpt: str, *, location: str = "line 1", **overrides) -> dict:
+    value = {
+        "source_id": "artifact",
+        "kind": "source_quote",
+        "location": location,
+        "excerpt": excerpt,
+    }
+    value.update(overrides)
+    return value
+
+
+def _quiet_finding(finding_id: str, evidence: list[dict]) -> dict:
+    return _finding(
+        id=finding_id,
+        severity="Low",
+        disposition="dismissed",
+        evidence=evidence,
+        proposal=None,
+    )
+
+
+def _census(corpus: Corpus, verdict) -> dict:
+    return json.loads(
+        corpus.get_artifact(verdict.artifacts["review_evidence_errors"])
+    )
+
+
+def _run_census(tmp_path: Path, payload: dict, **kwargs):
+    corpus = Corpus(tmp_path)
+    verdict = review(
+        b"artifact with needle in it",
+        _make_rubric(**kwargs.pop("rubric", {})),
+        backend=StubBackend(json.dumps(payload)),
+        corpus=corpus,
+        **kwargs,
+    )
+    return corpus, verdict
+
+
+def _two_bad_slot_payload() -> dict:
+    return _response(findings=[
+        _quiet_finding("f0", [_evidence("needle"), _evidence(
+            "a \"made-up\" quote", location="requirement:s1:0",
+        )]),
+        _quiet_finding("f1", [_evidence("needle")]),
+        _quiet_finding("f2", [_evidence("artifact")]),
+        _quiet_finding("f3", [_evidence("needle"), _evidence(
+            "back\\slash text", location="attack:f3:oracle",
+        )]),
+    ])
+
+
+def test_census_lists_every_failing_evidence_slot_in_order(tmp_path: Path):
+    corpus, verdict = _run_census(
+        tmp_path, _two_bad_slot_payload(), collect_evidence_errors=True,
+    )
+    assert verdict.reasoning == (
+        "invalid review_v2 response: findings[0].evidence[1].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    record = _census(corpus, verdict)
+    assert record["schema_version"] == "assay.review-evidence-errors.v1"
+    assert record["validation_error"] == verdict.reasoning
+    assert record["truncated"] is False
+    assert record["entries"] == [
+        {
+            "path": "findings[0].evidence[1]",
+            "error": (
+                "findings[0].evidence[1].excerpt: is not a verbatim "
+                "substring of 'artifact'"
+            ),
+            "finding_id": "f0",
+            "location": "requirement:s1:0",
+            "source_id": "artifact",
+        },
+        {
+            "path": "findings[3].evidence[1]",
+            "error": (
+                "findings[3].evidence[1].excerpt: is not a verbatim "
+                "substring of 'artifact'"
+            ),
+            "finding_id": "f3",
+            "location": "attack:f3:oracle",
+            "source_id": "artifact",
+        },
+    ]
+
+
+def test_census_with_one_failing_slot_keeps_reason_and_one_entry(
+    tmp_path: Path,
+):
+    payload = _response(findings=[
+        _quiet_finding("f0", [_evidence("needle"), _evidence("absent text")]),
+    ])
+    corpus, verdict = _run_census(
+        tmp_path, payload, collect_evidence_errors=True,
+    )
+    assert verdict.reasoning == (
+        "invalid review_v2 response: findings[0].evidence[1].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    assert [item["path"] for item in _census(corpus, verdict)["entries"]] == [
+        "findings[0].evidence[1]",
+    ]
+
+
+# Recorded from the unchanged primitive before the census or catalog existed.
+_GOLDEN_PASSING_VERDICT_SHA256 = (
+    "sha256:9b979c3f4c8e18a1e37e195e72fee38cc42a284f2a858de072bac75eff4a40d7"
+)
+_GOLDEN_REFUSED_VERDICT_SHA256 = (
+    "sha256:b690f71e66aef999867a0fe10be6e1731c3833e9c6c0471f292471c662203f15"
+)
+
+
+def _passing_census_payload() -> dict:
+    return _response(findings=[_quiet_finding("f0", [_evidence("needle")])])
+
+
+def test_passing_reply_with_census_requested_is_byte_identical(
+    tmp_path: Path,
+):
+    from assay.canonical import hash_record
+
+    _, plain = _run_census(tmp_path / "plain", _passing_census_payload())
+    assert hash_record(plain) == _GOLDEN_PASSING_VERDICT_SHA256
+    corpus, verdict = _run_census(
+        tmp_path, _passing_census_payload(), collect_evidence_errors=True,
+    )
+    assert verdict.decision == "pass"
+    assert "review_evidence_errors" not in verdict.artifacts
+    assert hash_record(verdict) == _GOLDEN_PASSING_VERDICT_SHA256
+
+
+@pytest.mark.parametrize("keyword", [{}, {"collect_evidence_errors": False}])
+def test_refused_reply_without_census_is_byte_identical(
+    tmp_path: Path,
+    keyword: dict,
+):
+    from assay.canonical import hash_record
+
+    corpus, verdict = _run_census(tmp_path, _two_bad_slot_payload(), **keyword)
+    assert "review_evidence_errors" not in verdict.artifacts
+    assert hash_record(verdict) == _GOLDEN_REFUSED_VERDICT_SHA256
+    assert not (tmp_path / "artifacts" / "review_evidence_errors").exists()
+
+
+def test_census_follows_an_earlier_non_evidence_error(tmp_path: Path):
+    first = _quiet_finding("f0", [_evidence("needle")])
+    first["severity"] = "Severe"
+    payload = _response(findings=[
+        first,
+        _quiet_finding("f1", [_evidence("absent text")]),
+    ])
+    corpus, verdict = _run_census(
+        tmp_path, payload, collect_evidence_errors=True,
+    )
+    assert verdict.reasoning.startswith(
+        "invalid review_v2 response: findings[0].severity:"
+    )
+    assert [item["path"] for item in _census(corpus, verdict)["entries"]] == [
+        "findings[1].evidence[0]",
+    ]
+
+
+def test_malformed_coverage_writes_no_census(tmp_path: Path):
+    payload = _two_bad_slot_payload()
+    payload["coverage"] = {"complete": True}
+    corpus, verdict = _run_census(
+        tmp_path, payload, collect_evidence_errors=True,
+    )
+    assert verdict.reasoning.startswith("invalid review_v2 response: coverage")
+    assert "review_evidence_errors" not in verdict.artifacts
+
+
+def test_census_stops_at_its_entry_bound(tmp_path: Path):
+    payload = _response(findings=[
+        _quiet_finding(f"f{index}", [_evidence(f"absent {index}")])
+        for index in range(200)
+    ])
+    corpus, verdict = _run_census(
+        tmp_path, payload, collect_evidence_errors=True,
+    )
+    record = _census(corpus, verdict)
+    assert len(record["entries"]) == 128
+    assert record["truncated"] is True
+    assert record["entries"][-1]["path"] == "findings[127].evidence[0]"
+
+
+def test_census_lists_criterion_result_evidence(tmp_path: Path):
+    payload = _response(
+        findings=[_quiet_finding("f0", [_evidence("absent one")])],
+        criterion_results=[_criterion_result(evidence=[
+            _evidence("needle"),
+            _evidence("absent two"),
+        ])],
+    )
+    corpus, verdict = _run_census(
+        tmp_path,
+        payload,
+        collect_evidence_errors=True,
+        rubric={"required_criteria": ("criterion.one",)},
+    )
+    entries = _census(corpus, verdict)["entries"]
+    assert [item["path"] for item in entries] == [
+        "findings[0].evidence[0]",
+        "criterion_results[0].evidence[1]",
+    ]
+    assert entries[1]["finding_id"] is None
+
+
+def test_census_keyword_must_be_a_bool(tmp_path: Path):
+    with pytest.raises(TypeError, match="collect_evidence_errors must be a bool"):
+        _run_census(tmp_path, _response(), collect_evidence_errors=1)
+
+
+# A made-up packet with a clause holding a double quote, one holding a
+# backslash, one holding both, and one crossing a line break.
+_CITE_CLAUSES = {
+    "requirement:s1:0": 'The widget reports "ready" only after setup.',
+    "requirement:s1:1": "Paths keep the C:\\tmp\\out separator intact.",
+    "requirement:s1:2": 'A "quoted" name may hold a \\ mark too.',
+    "requirement:s1:3": "First line of the rule\nsecond line of the rule.",
+}
+_CITE_ORACLES = {
+    "atk-a": 'Calling start() twice prints "busy" on the second call.',
+    "atk-b": "The parser keeps a trailing \\ in the stored name.",
+}
+
+
+def _cite_packet() -> str:
+    attacks = []
+    for attack_id, locations in (
+        ("atk-a", ("requirement:s1:0", "requirement:s1:1")),
+        ("atk-b", ("requirement:s1:2", "requirement:s1:3")),
+    ):
+        attacks.append({
+            "attack_id": attack_id,
+            "oracle": _CITE_ORACLES[attack_id],
+            "root_requirements": [
+                {"location": location, "requirement_ref": _CITE_CLAUSES[location]}
+                for location in locations
+            ],
+        })
+    return json.dumps(
+        {"attacks": attacks}, ensure_ascii=False, sort_keys=True, indent=2,
+    )
+
+
+def _bound(text: str) -> str:
+    return json.dumps(text, ensure_ascii=False)[1:-1]
+
+
+def _cite_catalog(packet: str | None = None, **overrides):
+    module = _review_primitive_module()
+    packet = _cite_packet() if packet is None else packet
+    entries = [
+        module.BoundLocationEntry(
+            finding_id=finding_id,
+            location=location,
+            excerpt=_bound(text),
+        )
+        for finding_id, location, text in (
+            ("atk-a", "requirement:s1:0", _CITE_CLAUSES["requirement:s1:0"]),
+            ("atk-a", "requirement:s1:1", _CITE_CLAUSES["requirement:s1:1"]),
+            ("atk-a", "attack:atk-a:oracle", _CITE_ORACLES["atk-a"]),
+            ("atk-b", "requirement:s1:2", _CITE_CLAUSES["requirement:s1:2"]),
+            ("atk-b", "requirement:s1:3", _CITE_CLAUSES["requirement:s1:3"]),
+            ("atk-b", "attack:atk-b:oracle", _CITE_ORACLES["atk-b"]),
+        )
+    ]
+    values = {
+        "source_id": "artifact",
+        "source_sha256": _text_hash(packet),
+        "entries": tuple(entries),
+    }
+    values.update(overrides)
+    return module.BoundLocationCatalog(**values)
+
+
+def _cite_reply(atk_a: list[dict], atk_b: list[dict] | None = None) -> dict:
+    findings = [_quiet_finding("atk-a", atk_a)]
+    if atk_b is not None:
+        findings.append(_quiet_finding("atk-b", atk_b))
+    return _response(findings=findings)
+
+
+def _run_cite(tmp_path: Path, payload: dict, **kwargs):
+    corpus = Corpus(tmp_path)
+    verdict = review(
+        _cite_packet().encode("utf-8"),
+        _make_rubric(),
+        backend=StubBackend(json.dumps(payload)),
+        corpus=corpus,
+        **kwargs,
+    )
+    return corpus, verdict
+
+
+def _citation_report(corpus: Corpus, verdict) -> dict:
+    return json.loads(corpus.get_artifact(
+        verdict.artifacts["review_bound_location_citation"]
+    ))
+
+
+def test_bound_location_catalog_refuses_malformed_input():
+    module = _review_primitive_module()
+    entry = module.BoundLocationEntry(
+        finding_id="atk-a", location="requirement:s1:0", excerpt="clause",
+    )
+    digest = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="duplicate"):
+        module.BoundLocationCatalog(
+            source_id="artifact", source_sha256=digest, entries=(entry, entry),
+        )
+    with pytest.raises(ValueError):
+        module.BoundLocationEntry(
+            finding_id="atk-a", location="requirement:s1:0", excerpt="",
+        )
+    with pytest.raises(ValueError, match="source_id"):
+        module.BoundLocationCatalog(
+            source_id="context:spec", source_sha256=digest, entries=(entry,),
+        )
+    with pytest.raises(ValueError, match="source_sha256"):
+        module.BoundLocationCatalog(
+            source_id="artifact", source_sha256="sha256:ABC", entries=(entry,),
+        )
+    with pytest.raises(ValueError, match="entries"):
+        module.BoundLocationCatalog(
+            source_id="artifact",
+            source_sha256=digest,
+            entries=tuple(
+                module.BoundLocationEntry(
+                    finding_id=f"atk-{index}",
+                    location="requirement:s1:0",
+                    excerpt="clause",
+                )
+                for index in range(257)
+            ),
+        )
+    with pytest.raises(TypeError):
+        module.BoundLocationCatalog(
+            source_id="artifact", source_sha256=digest, entries=[entry],
+        )
+
+
+def test_review_refuses_a_catalog_of_the_wrong_type(tmp_path: Path):
+    with pytest.raises(TypeError, match="bound_location_catalog must be"):
+        _run_cite(tmp_path, _cite_reply([]), bound_location_catalog={"x": 1})
+
+
+def test_catalog_replaces_a_misquoted_bound_clause(tmp_path: Path):
+    misquote = "The widget reports ready only after setup."
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([_evidence(misquote, location="requirement:s1:0")]),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "pass"
+    assert verdict.findings[0].evidence[0].excerpt == _bound(
+        _CITE_CLAUSES["requirement:s1:0"]
+    )
+    report = _citation_report(corpus, verdict)
+    assert report["applied"] is True
+    assert report["reason"] == "applied"
+    assert report["declined"] == []
+    assert report["actions"] == [{
+        "path": "findings[0].evidence[0].excerpt",
+        "finding_id": "atk-a",
+        "location": "requirement:s1:0",
+        "excerpt_form": "not_in_source",
+        "before_sha256": _text_hash(misquote),
+        "before_chars": len(misquote),
+        "after_sha256": _text_hash(_bound(_CITE_CLAUSES["requirement:s1:0"])),
+        "after_chars": len(_bound(_CITE_CLAUSES["requirement:s1:0"])),
+    }]
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["requirement:s1:1", "requirement:s1:2", "requirement:s1:3"],
+)
+def test_catalog_replaces_the_location_string_for_each_clause_shape(
+    tmp_path: Path,
+    location: str,
+):
+    evidence = [_evidence(location, location=location)]
+    payload = (
+        _cite_reply(evidence)
+        if location == "requirement:s1:1"
+        else _cite_reply(
+            [_evidence("atk-a", location="attack_id")], evidence,
+        )
+    )
+    corpus, verdict = _run_cite(
+        tmp_path, payload, bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "pass"
+    cited = verdict.findings[-1].evidence[0].excerpt
+    assert cited == _bound(_CITE_CLAUSES[location])
+    assert cited in _cite_packet()
+    action = _citation_report(corpus, verdict)["actions"][-1]
+    assert action["excerpt_form"] == "location_string"
+    assert action["location"] == location
+
+
+def test_catalog_records_exact_and_fragment_forms(tmp_path: Path):
+    oracle = _bound(_CITE_ORACLES["atk-a"])
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([
+            _evidence(oracle, location="attack:atk-a:oracle"),
+            _evidence("reports \\\"ready\\\" only", location="requirement:s1:0"),
+        ]),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "pass"
+    forms = [
+        action["excerpt_form"]
+        for action in _citation_report(corpus, verdict)["actions"]
+    ]
+    assert forms == ["bound_bytes", "fragment_of_bound"]
+
+
+def test_catalog_declines_a_location_cited_twice_in_one_finding(
+    tmp_path: Path,
+):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([
+            _evidence("misquote one", location="requirement:s1:0"),
+            _evidence("misquote two", location="requirement:s1:0"),
+        ]),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "inconclusive"
+    assert verdict.reasoning.endswith("is not a verbatim substring of 'artifact'")
+    report = _citation_report(corpus, verdict)
+    assert report["actions"] == []
+    assert [item["reason"] for item in report["declined"]] == [
+        "location_cited_more_than_once",
+        "location_cited_more_than_once",
+    ]
+
+
+def test_catalog_declines_every_slot_of_a_repeated_finding_id(tmp_path: Path):
+    payload = _response(findings=[
+        _quiet_finding(
+            "atk-a", [_evidence("misquote", location="requirement:s1:0")],
+        ),
+        _quiet_finding(
+            "atk-a", [_evidence("misquote", location="requirement:s1:1")],
+        ),
+    ])
+    corpus, verdict = _run_cite(
+        tmp_path, payload, bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "inconclusive"
+    report = _citation_report(corpus, verdict)
+    assert report["actions"] == []
+    assert {item["reason"] for item in report["declined"]} == {
+        "finding_id_repeated",
+    }
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "requirement:s1:2",
+        "requirement:s1:0:0",
+        "requirement:s9:0",
+        "attack:atk-b:oracle",
+        "Requirement:s1:0",
+    ],
+)
+def test_catalog_leaves_locations_not_bound_for_the_finding(
+    tmp_path: Path,
+    location: str,
+):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([_evidence("misquoted clause", location=location)]),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "inconclusive"
+    assert verdict.reasoning == (
+        "invalid review_v2 response: findings[0].evidence[0].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    report = _citation_report(corpus, verdict)
+    assert report["applied"] is True
+    assert report["actions"] == []
+
+
+def test_catalog_with_another_digest_is_not_applied(tmp_path: Path):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([_evidence("misquote", location="requirement:s1:0")]),
+        bound_location_catalog=_cite_catalog(
+            source_sha256="sha256:" + "1" * 64,
+        ),
+    )
+    assert verdict.decision == "inconclusive"
+    report = _citation_report(corpus, verdict)
+    assert report["applied"] is False
+    assert report["reason"] == "source_digest_mismatch"
+    assert report["actions"] == []
+
+
+def test_catalog_entry_absent_from_source_is_not_applied(tmp_path: Path):
+    module = _review_primitive_module()
+    catalog = _cite_catalog()
+    catalog = module.BoundLocationCatalog(
+        source_id="artifact",
+        source_sha256=catalog.source_sha256,
+        entries=(
+            *catalog.entries,
+            module.BoundLocationEntry(
+                finding_id="atk-c",
+                location="requirement:s1:0",
+                excerpt="text that the packet does not hold",
+            ),
+        ),
+    )
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([_evidence("misquote", location="requirement:s1:0")]),
+        bound_location_catalog=catalog,
+    )
+    assert verdict.decision == "inconclusive"
+    report = _citation_report(corpus, verdict)
+    assert (report["applied"], report["reason"]) == (False, "entry_not_in_source")
+
+
+def test_catalog_is_not_applied_to_an_elided_artifact():
+    module = _review_primitive_module()
+    packet = _cite_packet()
+    payload = _cite_reply([_evidence("misquote", location="requirement:s1:0")])
+    for artifact_text, retained in ((packet[:-10], packet), (packet, packet + " ")):
+        new_payload, report = module._apply_bound_location_catalog(
+            payload,
+            catalog=_cite_catalog(),
+            artifact_text=artifact_text,
+            full_prompt_artifact=packet,
+            retained_artifact_text=retained,
+        )
+        assert new_payload is payload
+        assert (report["applied"], report["reason"]) == (
+            False, "artifact_elided",
+        )
+
+
+def test_catalog_has_no_effect_under_the_chunk_protocol(tmp_path: Path):
+    from assay.canonical import hash_record
+
+    artifact = ("A" * (_MAX_ARTIFACT_CHARS + 1)).encode()
+    module = _review_primitive_module()
+    catalog = module.BoundLocationCatalog(
+        source_id="artifact",
+        source_sha256=_text_hash(artifact.decode()),
+        entries=(module.BoundLocationEntry(
+            finding_id="atk-a", location="requirement:s1:0", excerpt="AAAA",
+        ),),
+    )
+    with_catalog = review(
+        artifact,
+        _make_rubric(),
+        backend=ChunkingBackend(),
+        corpus=Corpus(tmp_path / "with"),
+        bound_location_catalog=catalog,
+    )
+    without = review(
+        artifact,
+        _make_rubric(),
+        backend=ChunkingBackend(),
+        corpus=Corpus(tmp_path / "without"),
+    )
+    assert "review_bound_location_citation" not in with_catalog.artifacts
+    assert hash_record(with_catalog) == hash_record(without)
+
+
+def test_catalog_never_touches_criterion_result_evidence(tmp_path: Path):
+    payload = _cite_reply([_evidence(
+        _bound(_CITE_ORACLES["atk-a"]), location="attack:atk-a:oracle",
+    )])
+    payload["criterion_results"] = [_criterion_result(evidence=[
+        _evidence("misquote", location="requirement:s1:0"),
+    ])]
+    verdict = review(
+        _cite_packet().encode("utf-8"),
+        _make_rubric(required_criteria=("criterion.one",)),
+        backend=StubBackend(json.dumps(payload)),
+        corpus=Corpus(tmp_path),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "inconclusive"
+    assert verdict.reasoning.startswith(
+        "invalid review_v2 response: criterion_results[0].evidence[0].excerpt"
+    )
+
+
+def test_catalog_with_none_is_byte_identical(tmp_path: Path):
+    from assay.canonical import hash_record
+
+    payload = _cite_reply([_evidence("misquote", location="requirement:s1:0")])
+    _, explicit = _run_cite(tmp_path / "a", payload, bound_location_catalog=None)
+    _, omitted = _run_cite(tmp_path / "b", payload)
+    assert hash_record(explicit) == hash_record(omitted)
+    assert sorted(
+        path.relative_to(tmp_path / "a").as_posix()
+        for path in (tmp_path / "a").rglob("*.bin")
+    ) == sorted(
+        path.relative_to(tmp_path / "b").as_posix()
+        for path in (tmp_path / "b").rglob("*.bin")
+    )
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        _evidence("misquote", location="requirement:s1:0", extra="x"),
+        {**_evidence("misquote", location="requirement:s1:0"), "kind": 3},
+        _evidence("misquote", location="requirement:s1:0", source_id="context:x"),
+    ],
+)
+def test_catalog_leaves_evidence_objects_of_another_shape(
+    tmp_path: Path,
+    evidence: dict,
+):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([evidence]),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "inconclusive"
+    assert _citation_report(corpus, verdict)["actions"] == []
+
+
+@pytest.mark.parametrize(
+    "excerpt",
+    [
+        # Another clause of the same packet, quoted verbatim.
+        _bound(_CITE_CLAUSES["requirement:s1:1"]),
+        # Other packet text that is no part of the bound clause.
+        "root_requirements",
+    ],
+)
+def test_catalog_declines_a_verbatim_quote_of_other_packet_text(
+    tmp_path: Path,
+    excerpt: str,
+):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([_evidence(excerpt, location="requirement:s1:0")]),
+        bound_location_catalog=_cite_catalog(),
+    )
+    # The generic parser accepts the verbatim quote. The bound clause is not
+    # substituted, so the caller's own validator still sees the other text.
+    assert verdict.findings[0].evidence[0].excerpt == excerpt
+    report = _citation_report(corpus, verdict)
+    assert report["actions"] == []
+    assert report["declined"] == [{
+        "path": "findings[0].evidence[0].excerpt",
+        "finding_id": "atk-a",
+        "location": "requirement:s1:0",
+        "reason": "excerpt_is_other_source_text",
+    }]
+
+
+def test_catalog_declines_a_blank_excerpt(tmp_path: Path):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([_evidence("   ", location="requirement:s1:0")]),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.reasoning == (
+        "invalid review_v2 response: findings[0].evidence[0].excerpt: "
+        "expected non-empty string"
+    )
+    assert [
+        item["reason"] for item in _citation_report(corpus, verdict)["declined"]
+    ] == ["excerpt_blank"]
+
+
+def test_catalog_leaves_another_attacks_oracle_location(tmp_path: Path):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply(
+            [_evidence("misquote", location="attack:atk-b:oracle")],
+            [_evidence("misquote", location="attack:atk-a:oracle")],
+        ),
+        bound_location_catalog=_cite_catalog(),
+    )
+    assert verdict.decision == "inconclusive"
+    assert _citation_report(corpus, verdict)["actions"] == []
+
+
+def test_catalog_substitution_runs_before_the_unchanged_census(tmp_path: Path):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _cite_reply([
+            _evidence("misquote", location="requirement:s1:0"),
+            _evidence("other misquote", location="requirement:s9:9"),
+        ]),
+        bound_location_catalog=_cite_catalog(),
+        collect_evidence_errors=True,
+    )
+    assert verdict.reasoning == (
+        "invalid review_v2 response: findings[0].evidence[1].excerpt: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    assert [item["path"] for item in _census(corpus, verdict)["entries"]] == [
+        "findings[0].evidence[1]",
+    ]
+    assert len(_citation_report(corpus, verdict)["actions"]) == 1
+
+
+# A reviewer that cites its own bound location but writes, unescaped, the text
+# of another bound clause or oracle must stay refused. The caller supplies the
+# decoded (JSON value) form of each bound text, which the escaped source cannot
+# show.
+_CITE_DECODED = {
+    **_CITE_CLAUSES,
+    **{
+        f"attack:{attack_id}:oracle": text
+        for attack_id, text in _CITE_ORACLES.items()
+    },
+}
+
+
+def _decoded_cite_catalog(other_decoded: tuple[str, ...] = ()):
+    module = _review_primitive_module()
+    plain = _cite_catalog()
+    return module.BoundLocationCatalog(
+        source_id="artifact",
+        source_sha256=plain.source_sha256,
+        entries=tuple(
+            module.BoundLocationEntry(
+                finding_id=entry.finding_id,
+                location=entry.location,
+                excerpt=entry.excerpt,
+                decoded=_CITE_DECODED[entry.location],
+            )
+            for entry in plain.entries
+        ),
+        other_decoded=other_decoded,
+    )
+
+
+def _one_cite_reply(finding_id: str, location: str, excerpt: str) -> dict:
+    evidence = [_evidence(excerpt, location=location)]
+    if finding_id == "atk-a":
+        return _cite_reply(evidence)
+    return _cite_reply([_evidence("atk-a", location="attack_id")], evidence)
+
+
+@pytest.mark.parametrize(
+    ("finding_id", "location", "excerpt"),
+    [
+        # A sibling clause holding a double quote, written unescaped.
+        ("atk-a", "requirement:s1:1", _CITE_CLAUSES["requirement:s1:0"]),
+        # A sibling clause holding a backslash, written unescaped.
+        ("atk-a", "requirement:s1:0", _CITE_CLAUSES["requirement:s1:1"]),
+        # A sibling clause holding both, written unescaped.
+        ("atk-b", "requirement:s1:3", _CITE_CLAUSES["requirement:s1:2"]),
+        # Another attack's oracle, written unescaped.
+        ("atk-a", "requirement:s1:0", _CITE_ORACLES["atk-b"]),
+        # The own attack's oracle, written unescaped at a clause location.
+        ("atk-a", "requirement:s1:1", _CITE_ORACLES["atk-a"]),
+        # Text that holds a whole other clause, unescaped.
+        ("atk-a", "requirement:s1:0", "See: " + _CITE_CLAUSES["requirement:s1:2"]),
+        # A substantive part of a sibling clause, unescaped.
+        ("atk-a", "requirement:s1:1", 'reports "ready" only after'),
+    ],
+)
+def test_catalog_declines_an_unescaped_quote_of_another_bound_text(
+    tmp_path: Path,
+    finding_id: str,
+    location: str,
+    excerpt: str,
+):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _one_cite_reply(finding_id, location, excerpt),
+        bound_location_catalog=_decoded_cite_catalog(),
+    )
+    index = 0 if finding_id == "atk-a" else 1
+    path = f"findings[{index}].evidence[0].excerpt"
+    assert excerpt not in _cite_packet()
+    assert verdict.decision == "inconclusive"
+    assert verdict.reasoning == (
+        f"invalid review_v2 response: {path}: "
+        "is not a verbatim substring of 'artifact'"
+    )
+    report = _citation_report(corpus, verdict)
+    assert report["applied"] is True
+    assert report["actions"] == []
+    assert report["declined"] == [{
+        "path": path,
+        "finding_id": finding_id,
+        "location": location,
+        "reason": "excerpt_is_other_bound_text",
+    }]
+    assert excerpt not in json.dumps(report, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("finding_id", "location", "excerpt"),
+    [
+        # The own clause, written unescaped.
+        ("atk-a", "requirement:s1:0", _CITE_CLAUSES["requirement:s1:0"]),
+        ("atk-b", "requirement:s1:2", _CITE_CLAUSES["requirement:s1:2"]),
+        # The own oracle, written unescaped.
+        ("atk-b", "attack:atk-b:oracle", _CITE_ORACLES["atk-b"]),
+        # A fragment of the own clause, written unescaped.
+        ("atk-b", "requirement:s1:2", '"quoted" name may hold a \\ mark'),
+        # Text found nowhere.
+        ("atk-a", "requirement:s1:0", "The widget says ready after setup."),
+    ],
+)
+def test_catalog_with_decoded_forms_still_replaces_own_text(
+    tmp_path: Path,
+    finding_id: str,
+    location: str,
+    excerpt: str,
+):
+    corpus, verdict = _run_cite(
+        tmp_path,
+        _one_cite_reply(finding_id, location, excerpt),
+        bound_location_catalog=_decoded_cite_catalog(),
+    )
+    assert excerpt not in _cite_packet()
+    assert verdict.decision == "pass"
+    assert verdict.findings[-1].evidence[0].excerpt == _bound(
+        _CITE_DECODED[location]
+    )
+    report = _citation_report(corpus, verdict)
+    assert report["declined"] == []
+    assert [
+        (action["location"], action["excerpt_form"])
+        for action in report["actions"]
+    ] == [(location, "not_in_source")]
+
+
+def test_catalog_declines_text_shared_by_its_own_and_another_bound_text():
+    module = _review_primitive_module()
+    packet = _cite_packet()
+    shared = 'The widget reports "ready" only'
+
+    def apply(other_decoded: tuple[str, ...], excerpt: str):
+        return module._apply_bound_location_catalog(
+            _cite_reply([_evidence(excerpt, location="requirement:s1:0")]),
+            catalog=_decoded_cite_catalog(other_decoded),
+            artifact_text=packet,
+            full_prompt_artifact=packet,
+            retained_artifact_text=packet,
+        )[1]
+
+    # Related to its own clause and to another bound text: fail closed.
+    report = apply(('The widget reports "ready" only after reset.',), shared)
+    assert report["actions"] == []
+    assert [item["reason"] for item in report["declined"]] == [
+        "excerpt_is_other_bound_text",
+    ]
+    # Without the other text, the same fragment of its own clause is replaced.
+    assert [
+        action["excerpt_form"] for action in apply((), shared)["actions"]
+    ] == ["not_in_source"]
+    # Another bound text equal to its own is the same text, not another one.
+    own = _CITE_CLAUSES["requirement:s1:0"]
+    assert len(apply((own,), own)["actions"]) == 1
+    # Containment of a trivial (under 8 characters) other text is no relation.
+    assert len(apply(('"ready"',), own)["actions"]) == 1
+    assert apply(('"ready"',), '"ready"')["declined"][0]["reason"] == (
+        "excerpt_is_other_bound_text"
+    )
+
+
+def test_catalog_without_decoded_forms_replaces_as_before(tmp_path: Path):
+    from assay.canonical import hash_record
+
+    excerpt = _CITE_CLAUSES["requirement:s1:1"]
+    corpus, verdict = _run_cite(
+        tmp_path / "plain",
+        _one_cite_reply("atk-a", "requirement:s1:0", excerpt),
+        bound_location_catalog=_cite_catalog(),
+    )
+    report = _citation_report(corpus, verdict)
+    assert verdict.decision == "pass"
+    assert [action["excerpt_form"] for action in report["actions"]] == [
+        "not_in_source",
+    ]
+    assert "decoded_sha256" not in report
+    # Recorded from the built change before decoded forms existed.
+    assert hash_record(verdict) == _CITE_PLAIN_CATALOG_GOLDEN
+    decoded_report = _citation_report(*_run_cite(
+        tmp_path / "decoded",
+        _one_cite_reply("atk-a", "requirement:s1:0", excerpt),
+        bound_location_catalog=_decoded_cite_catalog(),
+    ))
+    assert decoded_report["catalog_sha256"] == report["catalog_sha256"]
+    assert decoded_report["decoded_sha256"].startswith("sha256:")
+
+
+_CITE_PLAIN_CATALOG_GOLDEN = (
+    "sha256:6cad7bd96117ba89bd5901be133595343da3f99b251b1fbef0da227386d778dc"
+)
+
+
+def test_bound_location_catalog_refuses_malformed_decoded_forms():
+    module = _review_primitive_module()
+    digest = "sha256:" + "0" * 64
+    with pytest.raises(TypeError, match="decoded"):
+        module.BoundLocationEntry(
+            finding_id="atk-a",
+            location="requirement:s1:0",
+            excerpt="clause",
+            decoded=b"clause",
+        )
+    entry = module.BoundLocationEntry(
+        finding_id="atk-a", location="requirement:s1:0", excerpt="clause",
+    )
+    assert entry.decoded is None
+    for other_decoded in (["clause"], ("clause", 3)):
+        with pytest.raises(TypeError, match="other_decoded"):
+            module.BoundLocationCatalog(
+                source_id="artifact",
+                source_sha256=digest,
+                entries=(entry,),
+                other_decoded=other_decoded,
+            )
+    with pytest.raises(ValueError, match="other_decoded"):
+        module.BoundLocationCatalog(
+            source_id="artifact",
+            source_sha256=digest,
+            entries=(entry,),
+            other_decoded=tuple(f"text {index}" for index in range(1025)),
+        )

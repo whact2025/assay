@@ -423,6 +423,21 @@ anchor digest. It is effective only alongside source-anchor materialization and
 never relaxes a required-anchor catalog. Supplying no policy selects strict
 parsing.
 
+`collect_evidence_errors=True` adds, to a refused single-prompt response only,
+a record of every evidence slot the same parser refuses; the refusal and its
+reason are unchanged. `bound_location_catalog` takes a `BoundLocationCatalog`
+of `BoundLocationEntry(finding_id, location, excerpt)` items bound to the
+exact artifact text by its digest. A finding's evidence that cites one of its
+own catalog locations once has its excerpt set to the bound bytes before the
+unchanged parser runs; a blank excerpt or a verbatim quote of other source
+text is declined, and every replacement and declined slot is recorded. The
+optional `BoundLocationEntry.decoded` and `BoundLocationCatalog.other_decoded`
+give the decoded text of bound scalars; with them, an excerpt that quotes the
+decoded text of another bound scalar is declined too. Omitted, they change
+nothing. Both
+are importable from `assay.primitives.review`, are inert when omitted, and
+have no effect under map/reduce.
+
 ### `implement` and `capture_workspace_delta`
 
 `implement` performs one backend invocation, captures the scoped cumulative
