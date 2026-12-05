@@ -1264,8 +1264,12 @@ bounded repair a candidate-wide reference finding granting
 
 Each planner invocation advertises a strict TierDAG JSON Schema. Its root
 holds `tiers` and `build_settings`, an array of at most eight distinct single
-tokens (`^[A-Za-z0-9_.]+$`, at most 64 characters) that the root intent names
-as compile-time build settings; it is empty when the intent names none. A
+tokens (`^[A-Za-z0-9_.]{1,64}$`: one to 64 of those characters) that the root
+intent names as compile-time build settings; it is empty when the intent names
+none. The length bound is stated inside the pattern, and no node of a response
+schema combines `pattern` with `minLength` or `maxLength`, because some
+constrained decoders cannot enforce a pattern together with length bounds and
+refuse the whole request. A
 reply without the key parses with no settings, and the review bytes carry the
 key only when it is non-empty. Parsed scope
 paths are normalized to the project execution root: a leading
