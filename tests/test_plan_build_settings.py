@@ -117,9 +117,7 @@ def test_response_schema_requires_bounded_single_token_settings():
         "type": "array",
         "items": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_.]+$",
-            "minLength": 1,
-            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_.]{1,64}$",
         },
         "maxItems": 8,
         "uniqueItems": True,

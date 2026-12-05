@@ -311,11 +311,13 @@ def _tier_dag_response_schema() -> dict[str, object]:
         },
         "build_settings": {
             "type": "array",
+            # The length bound is stated inside the pattern, as for
+            # ``reference_id`` above: some constrained decoders cannot enforce
+            # a pattern together with minLength or maxLength and refuse the
+            # whole request.
             "items": {
                 "type": "string",
-                "pattern": "^[A-Za-z0-9_.]+$",
-                "minLength": 1,
-                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_.]{1,64}$",
             },
             "maxItems": 8,
             "uniqueItems": True,
