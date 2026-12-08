@@ -1244,8 +1244,11 @@ and both are granted. Ids, excerpts and suggested actions grant nothing; a
 (category, kind) outside the table grants nothing, and so do a location that
 more than one pair renders, a tier's own id and a location that a planner's
 tier and slice ids make equal to a DAG-level root or begin with one followed
-by a dot. `candidate_correction_grants` returns the typed per-slice grants in
-the order the DAG lists its tiers and their slices, not the topological order.
+by a dot. A `test_path_trips_existing` finding, which a consumer's validator
+raises when a planned new test path makes existing tests fail, grants only
+when it carries `targets`. `candidate_correction_grants` returns the typed
+per-slice grants in the order the DAG lists its tiers and their slices, not
+the topological order.
 
 A tier or slice added, removed, moved or renamed (a reorder is a move), or
 another tier attribute changed (`depends_on`, `smoke_bench_config`), is

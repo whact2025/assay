@@ -7010,7 +7010,11 @@ _S1_PINNED_LOCATIONS = {
     },
     ("other", "empty_plan_scope"): {"t0:s1"},
     ("other", "parallel_conflict"): {"t0:s1|s0"},
+    ("test_path_trips_existing", "test_path_probe"): {"t0.s1.creates_paths"},
 }
+
+# Entries that grant only through a finding carrying targets.
+_TARGETED_ENTRIES = {("test_path_trips_existing", "test_path_probe")}
 
 
 def _located_finding(category: str, kind: str, location: str) -> Finding:
@@ -7021,6 +7025,10 @@ def _located_finding(category: str, kind: str, location: str) -> Finding:
         evidence=(Evidence(kind=kind, location=location, excerpt="located"),),
         suggested_action="fix it",
         source="deterministic",
+        targets=(
+            ("pkg/elsewhere_test.py",)
+            if (category, kind) in _TARGETED_ENTRIES else ()
+        ),
     )
 
 
@@ -7042,6 +7050,239 @@ def test_correction_grants_match_only_the_pinned_location_form(entry, location):
     }
 
     assert ("s1" in named) == (location in _S1_PINNED_LOCATIONS[entry])
+
+
+# A consumer's probe found that a planned new test path makes existing tests
+# fail; its finding names verified alternative paths as targets.
+_PROBE_TARGETS = ("tests/unit/new_test.py", "tests/new_test.py")
+
+
+def _with_new_test(payload, path: str = "tests/ci/new_test.py") -> None:
+    directive = _directive_of(payload, 0, 1)
+    directive["creates_paths"] = [path]
+    directive["intent"] = f"Read options as ref-settings shows; add {path}."
+
+
+def _probe_finding(
+    location: str = "t0.s1.creates_paths",
+    *,
+    kind: str = "test_path_probe",
+    targets: tuple[str, ...] = _PROBE_TARGETS,
+    source: str = "deterministic",
+) -> Finding:
+    return Finding(
+        id="test_path_trips_existing__t0__s1",
+        severity="Critical",
+        category="test_path_trips_existing",
+        evidence=(Evidence(
+            kind=kind,
+            location=location,
+            excerpt=(
+                "placeholders at tests/ci/new_test.py made "
+                "tests/test_cfg.py::test_lists fail"
+            ),
+        ),),
+        suggested_action="Move tests/ci/new_test.py to one of the targets.",
+        source=source,
+        targets=targets,
+    )
+
+
+def test_probe_finding_grants_creates_paths_and_intent_on_its_slice_only():
+    from assay.primitives.plan import (
+        CandidateCorrectionGrant,
+        candidate_correction_grants,
+    )
+
+    grants = candidate_correction_grants(
+        _correction_dag(_with_new_test), (_probe_finding(),),
+    )
+
+    assert grants == (
+        CandidateCorrectionGrant(
+            tier_id="t0",
+            slice_id="s1",
+            fields=frozenset({"creates_paths", "intent"}),
+            scope_paths=frozenset(_PROBE_TARGETS),
+        ),
+    )
+
+
+@pytest.mark.parametrize("finding", [
+    _probe_finding(targets=()),
+    _probe_finding(source="llm"),
+    _probe_finding(kind="filesystem_check"),
+    _probe_finding("t0.s1.files_in_scope"),
+    _probe_finding("t0.s1.intent"),
+    _probe_finding("t0.s0.creates_paths", targets=()),
+], ids=[
+    "no_targets", "model_source", "other_kind", "scope_location",
+    "intent_location", "other_slice_no_targets",
+])
+def test_probe_finding_grants_nothing_without_targets_or_off_its_form(finding):
+    from assay.primitives.plan import candidate_correction_grants
+
+    assert candidate_correction_grants(
+        _correction_dag(_with_new_test), (finding,),
+    ) == ()
+
+
+def _moved(path: str, *, intent: bool = True):
+    def edit(payload):
+        _with_new_test(payload)
+        directive = _directive_of(payload, 0, 1)
+        directive["creates_paths"] = [path]
+        if intent:
+            directive["intent"] = f"Read options as ref-settings shows; add {path}."
+
+    return edit
+
+
+@pytest.mark.parametrize("target", _PROBE_TARGETS)
+@pytest.mark.parametrize("intent", [True, False])
+def test_correction_guard_admits_moving_a_new_test_path_to_a_probe_target(
+    target, intent,
+):
+    from assay.primitives.plan import candidate_correction_guard
+
+    assert candidate_correction_guard(
+        before=_correction_dag(_with_new_test),
+        after=_correction_dag(_moved(target, intent=intent)),
+        findings=(_probe_finding(),),
+    ) == ()
+
+
+def _also(*edits):
+    def edit(payload):
+        for one in edits:
+            one(payload)
+
+    return edit
+
+
+@pytest.mark.parametrize(("edit", "findings", "refused"), [
+    (
+        _moved("tests/ci/other_test.py"),
+        (_probe_finding(),),
+        ["candidate_correction_scope_gain__s1"],
+    ),
+    (
+        _also(
+            _moved(_PROBE_TARGETS[0]),
+            lambda payload: _directive_of(payload, 0, 1)[
+                "files_in_scope"
+            ].append(_PROBE_TARGETS[1]),
+        ),
+        (_probe_finding(),),
+        ["candidate_correction_unrelated_delta__s1"],
+    ),
+    (
+        _also(
+            _moved(_PROBE_TARGETS[0]),
+            lambda payload: _directive_of(payload, 0, 1).update(
+                verify_mode="build_only",
+            ),
+        ),
+        (_probe_finding(),),
+        ["candidate_correction_unrelated_delta__s1"],
+    ),
+    (
+        _also(
+            _moved(_PROBE_TARGETS[0]),
+            lambda payload: _directive_of(payload, 0, 0).update(
+                creates_paths=[_PROBE_TARGETS[1]],
+            ),
+        ),
+        (_probe_finding(),),
+        [
+            "candidate_correction_unrelated_delta__s0",
+            "candidate_correction_scope_gain__s0",
+        ],
+    ),
+    (
+        _moved(_PROBE_TARGETS[0]),
+        (_probe_finding(targets=()),),
+        [
+            "candidate_correction_unrelated_delta__s1",
+            "candidate_correction_scope_gain__s1",
+        ],
+    ),
+], ids=[
+    "unlisted_path", "files_in_scope", "other_field", "other_slice",
+    "finding_without_targets",
+])
+def test_correction_guard_refuses_more_than_a_move_to_a_probe_target(
+    edit, findings, refused,
+):
+    from assay.primitives.plan import candidate_correction_guard
+
+    assert [
+        finding.id
+        for finding in candidate_correction_guard(
+            before=_correction_dag(_with_new_test),
+            after=_correction_dag(edit),
+            findings=findings,
+        )
+    ] == refused
+
+
+def test_probe_finding_targets_reach_the_prompt_and_survive_the_corpus(tmp_path):
+    from assay.primitives.plan import (
+        candidate_correction_grants,
+        render_candidate_correction_prompt,
+    )
+
+    before = _correction_dag(_with_new_test)
+    finding = _probe_finding()
+    user = render_candidate_correction_prompt(
+        _make_spec(), before, (finding,), backend=object(),
+    ).user
+    assert finding.id in user
+    assert all(target in user for target in _PROBE_TARGETS)
+
+    corpus = Corpus(tmp_path)
+    verdict = Verdict(
+        rubric="pre_review_candidate_gate",
+        decision="reject",
+        findings=(finding,),
+        artifact_ref=corpus.put_artifact(b"candidate", kind="reviewed_artifacts"),
+        artifact_commit=None,
+        reasoning="deterministic candidate validation",
+        coverage=ReviewCoverage(
+            complete=True,
+            sources_reviewed=("artifact",),
+            omissions=(),
+        ),
+        backend_name=None,
+        transcript_ref=None,
+        cost_usd=0.0,
+        execution=None,
+        kind="validate",
+    )
+    restored = corpus.get_record(
+        corpus.put_record(verdict, kind="verdicts"), as_type=Verdict,
+    )
+    assert restored.findings == (finding,)
+    assert [
+        (grant.slice_id, grant.scope_paths)
+        for grant in candidate_correction_grants(before, restored.findings)
+    ] == [("s1", frozenset(_PROBE_TARGETS))]
+
+
+def test_no_library_code_emits_the_probe_category():
+    source_root = Path(__file__).resolve().parents[1] / "src" / "assay"
+    naming = sorted(
+        path.relative_to(source_root).as_posix()
+        for path in source_root.rglob("*.py")
+        if "test_path_trips_existing" in path.read_text(encoding="utf-8")
+    )
+    text = (source_root / "primitives" / "plan.py").read_text(encoding="utf-8")
+
+    # The category is a grant-table key and a docstring word, never a
+    # finding the library raises.
+    assert naming == ["primitives/plan.py"]
+    assert "category=\"test_path_trips_existing\"" not in text
+    assert "category='test_path_trips_existing'" not in text
 
 
 @pytest.mark.parametrize("empty_tier_id", ["t0.s1", "t0:s1"])
