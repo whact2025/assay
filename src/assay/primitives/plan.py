@@ -2151,8 +2151,18 @@ _CANDIDATE_CORRECTION_FIELD_GRANTS: Mapping[tuple[str, str], frozenset[str]] = (
         ("other", "non_root_requirement_ref"): frozenset({"requirement_refs"}),
         ("other", "empty_plan_scope"): _SCOPE_REPAIR_FIELDS,
         ("other", "parallel_conflict"): _SCOPE_REPAIR_FIELDS,
+        ("test_path_trips_existing", "test_path_probe"): frozenset(
+            {"creates_paths", "intent"}
+        ),
     })
 )
+
+# Entries of the grant table that grant only through a finding that carries
+# targets: a finding of such an entry with no targets grants nothing, so the
+# slice's write scope can gain a path only from the finding's targets.
+_CANDIDATE_CORRECTION_TARGETED_KEYS = frozenset({
+    ("test_path_trips_existing", "test_path_probe"),
+})
 
 # The one location form each entry of the grant table is emitted at. A
 # finding located in any other form grants nothing.
@@ -2187,6 +2197,8 @@ _CANDIDATE_CORRECTION_LOCATION_FORMS: Mapping[tuple[str, str], str] = (
             "tiers[<i>].slices[<j>].directive.requirement_refs[<k>]",
         ("other", "empty_plan_scope"): "<tier>:<slice>",
         ("other", "parallel_conflict"): "<tier>:<slice>|<slice>",
+        ("test_path_trips_existing", "test_path_probe"):
+            "<tier>.<slice>.creates_paths",
     })
 )
 
@@ -2320,6 +2332,8 @@ def _candidate_correction_position_grants(
             ))
             if granted is None or positions is None:
                 continue
+            if key in _CANDIDATE_CORRECTION_TARGETED_KEYS and not finding.targets:
+                continue
             for position in positions:
                 fields.setdefault(position, set()).update(granted)
                 scope_paths = paths.setdefault(position, set())
@@ -2433,7 +2447,8 @@ def candidate_correction_grants(
     plan's tier and slice ids make equal to a DAG-level root or begin with
     one followed by a dot. Ids, excerpts and suggested actions grant nothing.
     A slice's ``scope_paths`` are the ``targets`` of the findings that grant
-    that slice a scope field.
+    that slice a scope field. A ``test_path_trips_existing`` finding grants
+    only when it carries targets.
     """
 
     grants = _candidate_correction_position_grants(candidate_dag, findings)

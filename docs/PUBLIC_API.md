@@ -301,6 +301,13 @@ its tier and of a requirement reference in its slice; and `<scope field>` for
 | `other` | `non_root_requirement_ref` | `requirement_refs` | `tiers[<i>].slices[<j>].directive.requirement_refs[<k>]` |
 | `other` | `empty_plan_scope` | `creates_paths`, `files_in_scope` | `<tier>:<slice>` |
 | `other` | `parallel_conflict` | `creates_paths`, `files_in_scope` | `<tier>:<slice>\|<slice>` |
+| `test_path_trips_existing` | `test_path_probe` | `creates_paths`, `intent` | `<tier>.<slice>.creates_paths` |
+
+A `test_path_trips_existing` finding grants only when it carries `targets`;
+without them it grants nothing. Its slice may then change only `creates_paths`
+and `intent`, and its write scope may gain only those targets (the
+read-only-reference allowance above also applies). Assay emits no finding of
+this category; a consumer's candidate validator does.
 
 The revised DAG is then reviewed by a new fixed-candidate `plan` invocation.
 
