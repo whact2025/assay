@@ -1378,6 +1378,37 @@ the predicate's span itself (for example in a `candidate_transform`); that is
 the consumer's policy, and the transformed candidate still passes the same
 exact gate.
 
+A second public pure predicate,
+`assay.primitives.quote_class_requirement_repair`, extends the exact-excerpt
+repair beyond deletion-only markup loss by one substitution class: quote
+characters written as other quote characters, a second slip class seen in
+references; a slip class beyond quote characters is not repaired. The class is
+eight characters: the straight double quote, the apostrophe, the backtick, the
+typographic quotes U+2018, U+2019, U+201C and U+201D, and the double low-9
+quotation mark U+201E, which writers use in place of an opening double quote.
+The double reversed-9 mark U+201F, the single low-9 and reversed-9 marks U+201A
+and U+201B, and the acute accent are not in it. For a reference that fails the
+exact check, each maximal run of class characters in the reference must stand
+where a root source has a maximal non-empty run of them, of any length or kind
+(two apostrophes for a double quote, typographic or low-9 quotes, doubled
+backticks), and every other character must be equal after whitespace
+normalization; nothing may be added or dropped outside quote runs, and a quote
+run is never mapped to nothing. Exactly one match across intent, constraints
+and done criteria is required. The match may not cut a single-backtick code
+span with either edge (an edge may cut a pair of quotes in prose). Widened over
+adjacent class characters, a match that overlaps an opaque span or reaches
+backtick markup the parser does not interpret (both read as above) counts
+toward uniqueness and fails closed, as does any backslash in the reference or
+span. These refusals concern the root source; backtick runs in the reference
+are quote runs of any length. A reference made only of class characters and
+whitespace never qualifies. The work is bounded: one projection of each
+source, and the search stops at the second match. It returns the same
+`RequirementRefRepair` shape or `None`. It is a separate predicate so that
+`markup_only_requirement_repair` keeps its deletion-only contract unchanged;
+the requirement-reference gate does not call it, so the gate's findings and
+hints are unchanged. Applying its span is again the consumer's policy, and the
+result passes the same exact gate.
+
 The fallback parser turns non-JSON, missing structures, and parseable JSON of
 the wrong shape into a failed attempt that is fed back to the Planner. A slice,
 or a non-empty directive or `blast_radius`, must be an object and a non-empty

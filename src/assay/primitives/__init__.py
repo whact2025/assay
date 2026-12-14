@@ -14,6 +14,7 @@ from .plan import (
     candidate_correction_guard,
     markup_only_requirement_repair,
     plan,
+    quote_class_requirement_repair,
     render_candidate_correction_prompt,
 )
 from .review import ReviewResponseRepairPolicy, review
@@ -29,6 +30,7 @@ __all__ = [
     "RuleContextRequiredError",
     "plan",
     "markup_only_requirement_repair",
+    "quote_class_requirement_repair",
     "RequirementRefRepair",
     "candidate_correction_guard",
     "candidate_correction_grants",
