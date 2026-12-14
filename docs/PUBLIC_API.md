@@ -373,6 +373,26 @@ bounded; a call that would need more than a million alignment steps returns
 the original reference; the conditions are listed in the
 [architecture reference](ASSAY_ARCHITECTURE.md).
 
+`quote_class_requirement_repair(requirement_ref, *, root_spec)` is a second
+pure predicate of the same shape. For a reference that fails the exact source
+check, it returns a `RequirementRefRepair(source_id, span, start, end)` when
+exactly one root span differs from the reference only in its quote runs: each
+maximal run of `"`, `'`, the backtick, U+2018, U+2019, U+201C, U+201D or
+U+201E (the double low-9 quotation mark) in the reference stands for a maximal
+non-empty run of those characters in the span, of any length or kind, and
+every other character is equal after whitespace normalization. U+201F, U+201A,
+U+201B and the acute accent are not quote characters here. Otherwise it
+returns `None`, also when a quote run was dropped, when the span would cut a
+single-backtick code span (a pair of quotes in prose may be cut), when the
+span, widened over adjacent quote characters, overlaps a fence or a
+multi-backtick span of the root source or reaches an unclosed run or an
+escaped or unpaired backtick there, or when a backslash occurs; a reference of
+quote characters alone never qualifies. Backtick runs in the reference are
+quote runs of any length. Its work is bounded: one projection of each source,
+and the search stops at the second match. `plan` does not call it:
+requirement-reference findings and their hints are unchanged, and applying its
+span is the caller's policy.
+
 ### `review`
 
 Reviews bytes, a Path, or an existing `sha256:...` artifact-reference string

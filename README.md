@@ -246,7 +246,8 @@ from assay.corpus import (
 
 The primitives package re-exports selected controls such as
 `RuleContextRequiredError`, `GitCaptureError`, `ReviewResponseRepairPolicy`,
-`markup_only_requirement_repair`, `RequirementRefRepair`,
+`markup_only_requirement_repair`, `quote_class_requirement_repair`,
+`RequirementRefRepair`,
 `candidate_correction_guard`, `candidate_correction_grants`,
 `CandidateCorrectionGrant`, `render_candidate_correction_prompt`, and
 `CandidateCorrectionPrompt`. Other specialized errors are imported from the

@@ -1273,7 +1273,7 @@ def _requirement_display_wrapper_replacement(
 
 
 class RequirementRefRepair(NamedTuple):
-    """The one root span a markup-only requirement reference was copied from.
+    """The one root span a markup-only or quote-class reference came from.
 
     ``start`` and ``end`` are end-exclusive offsets into the
     whitespace-normalized root source named by ``source_id``.
@@ -1504,6 +1504,120 @@ def markup_only_requirement_repair(
     if start < 0:
         return None
     span = texts[source_id][start:end]
+    if "\\" in span:
+        return None
+    return RequirementRefRepair(source_id, span, start, end)
+
+
+# Characters of the quote class: straight double and single quote, backtick,
+# the four typographic quotes U+2018, U+2019, U+201C and U+201D, and the
+# double low-9 quotation mark U+201E. The double reversed-9 mark, the single
+# low-9 and reversed-9 marks and the acute accent are not in it.
+_QUOTE_CLASS_CHARS = frozenset("\"'`‘’“”„")
+
+
+def _quote_run_projection(text: str) -> tuple[str, list[int], list[int]]:
+    """Collapse each maximal quote-class run of ``text`` to one ``"``.
+
+    Returns the projection and, for each of its characters, the start and
+    end-exclusive offset in ``text``. A ``"`` in the projection always stands
+    for a whole run, because ``"`` is itself in the class.
+    """
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    index = 0
+    while index < len(text):
+        end = index + 1
+        if text[index] in _QUOTE_CLASS_CHARS:
+            while end < len(text) and text[end] in _QUOTE_CLASS_CHARS:
+                end += 1
+            chars.append('"')
+        else:
+            chars.append(text[index])
+        starts.append(index)
+        ends.append(end)
+        index = end
+    return "".join(chars), starts, ends
+
+
+def quote_class_requirement_repair(
+    requirement_ref: str,
+    *,
+    root_spec: "Spec",
+) -> RequirementRefRepair | None:
+    """Find the unique root span a reference copied with quote runs changed.
+
+    This is a pure predicate beside ``markup_only_requirement_repair``; it
+    changes nothing and does not make a reference valid. It answers only for
+    a reference that fails the exact source check. The quote class is eight
+    characters: the straight double quote, the apostrophe, the backtick, the
+    four typographic quotes U+2018, U+2019, U+201C and U+201D, and the double
+    low-9 quotation mark U+201E. Each maximal run of those characters in the
+    reference must stand where the root source has a maximal non-empty run
+    of them, of any length or kind; a run is never mapped to nothing, and
+    every other character must be equal after whitespace normalization.
+    Exactly one match across intent, constraints and done criteria is
+    required. The match must not cut a single-backtick code span with either
+    edge. Widened over adjacent class characters, a match that overlaps an
+    opaque span (a fence or a multi-backtick span, read as in
+    ``markup_only_requirement_repair``) or reaches backtick markup the parser
+    does not interpret (a run of two or more with no closer of the same
+    length, an escaped or unpaired backtick, and all text after it) counts
+    toward uniqueness and fails closed, as does any backslash in the
+    reference or the span. Backtick runs in the reference are quote runs of
+    any length. A reference with no character outside the class and
+    whitespace never qualifies. The work is bounded: one projection of each
+    source, and the search stops at the second match.
+    """
+    reference = _normalized_requirement_excerpt(requirement_ref)
+    if not reference or "\\" in reference:
+        return None
+    sources = _root_requirement_sources(root_spec)
+    if any(reference in source_text for _, source_text in sources):
+        return None
+    if not "".join(
+        char for char in reference if char not in _QUOTE_CLASS_CHARS
+    ).strip():
+        return None
+    needle, _, _ = _quote_run_projection(reference)
+
+    matches: list[tuple[str, int, int]] = []
+    for source_id, source_text in sources:
+        projection, starts, ends = _quote_run_projection(source_text)
+        found = projection.find(needle)
+        while found >= 0:
+            matches.append(
+                (source_id, starts[found], ends[found + len(needle) - 1])
+            )
+            if len(matches) > 1:
+                return None
+            found = projection.find(needle, found + 1)
+    if len(matches) != 1:
+        return None
+    source_id, start, end = matches[0]
+    source_text = dict(sources)[source_id]
+    spans, _, opaque, limit = _code_span_markup(source_text)
+    # Widened over adjacent quote-class characters, the match must neither
+    # touch an opaque span (a fence or a multi-backtick span) nor reach
+    # backtick markup the parser does not interpret.
+    low = start
+    while low and source_text[low - 1] in _QUOTE_CLASS_CHARS:
+        low -= 1
+    high = end
+    while high < len(source_text) and source_text[high] in _QUOTE_CLASS_CHARS:
+        high += 1
+    if high > limit or any(
+        low < opaque_end and opaque_start < high
+        for opaque_start, opaque_end in opaque
+    ):
+        return None
+    for opening, span_end in spans:
+        if opening < end and start < span_end and not (
+            start <= opening and span_end <= end
+        ):
+            return None
+    span = source_text[start:end]
     if "\\" in span:
         return None
     return RequirementRefRepair(source_id, span, start, end)
@@ -4659,5 +4773,6 @@ __all__ = [
     "candidate_correction_guard",
     "markup_only_requirement_repair",
     "plan",
+    "quote_class_requirement_repair",
     "render_candidate_correction_prompt",
 ]

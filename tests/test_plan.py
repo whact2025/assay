@@ -14,6 +14,7 @@ import copy
 import hashlib
 import itertools
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,12 +57,14 @@ from assay.canonical import hash_record, parse, serialize
 from assay.corpus.codec import decode_dataclass
 from assay.primitives.plan import (
     _PLANNER_SYSTEM_PROMPT,
+    _QUOTE_CLASS_CHARS,
     _active_finding_frontier,
     _active_planner_feedback,
     _canonicalize_scope_path,
     _candidate_repair_allowed_fields,
     _candidate_repair_changed_fields,
     _candidate_repair_delta_finding,
+    _code_span_markup,
     _compute_weighted_severity,
     _empty_scope_findings,
     _finding_semantic_key,
@@ -76,6 +79,7 @@ from assay.primitives.plan import (
     _validated_project_root,
     markup_only_requirement_repair,
     plan,
+    quote_class_requirement_repair,
 )
 from assay.primitives.review import review as assay_review
 
@@ -3283,6 +3287,527 @@ def test_code_span_quote_loss_gets_exact_hint_but_stays_invalid(
     assert _requirement_ref_source_findings(
         corrected, root_spec=spec, round_index=1,
     ) == ()
+
+
+# Quote-class reference repair: a reference copied word for word whose only
+# change is that runs of quote characters were written as other runs of quote
+# characters (two apostrophes for a double quote, typographic quotes, doubled
+# backticks).
+_QUOTE_CLASS = "\"'`‘’“”„"
+_QUOTE_WRITES = (
+    'The reader writes `"ledger.db"` beside the input'
+    " and logs `\"ledger is stale\"` when stamps differ."
+)
+_QUOTE_RUN = "Run `tool --sync` before `tool --report` on each host."
+_QUOTE_INTENT = " ".join((
+    _QUOTE_WRITES,
+    _QUOTE_RUN,
+    "Each row keeps the `id` field.",
+    "Every index sorts by the `id` field.",
+    "Patterns like `a\\d+` are skipped.",
+    "A plain sentence without markup.",
+))
+
+
+@pytest.mark.parametrize(
+    ("requirement_ref", "expected_span"),
+    [
+        pytest.param(
+            "The reader writes `''ledger.db''` beside the input",
+            'The reader writes `"ledger.db"` beside the input',
+            id="double_quote_as_two_apostrophes",
+        ),
+        pytest.param(
+            "The reader writes `''ledger.db''` beside the input"
+            " and logs `''ledger is stale''` when stamps differ.",
+            _QUOTE_WRITES, id="two_code_spans_as_apostrophes",
+        ),
+        pytest.param(
+            "and logs `''ledger is stale''` when stamps",
+            'and logs `"ledger is stale"` when stamps',
+            id="inner_excerpt_as_apostrophes",
+        ),
+        pytest.param(
+            "Run ``tool --sync`` before ``tool --report`` on each host.",
+            _QUOTE_RUN, id="doubled_backticks",
+        ),
+        pytest.param(
+            "Run ``tool --sync`` before `tool --report` on",
+            "Run `tool --sync` before `tool --report` on",
+            id="one_span_doubled",
+        ),
+        pytest.param(
+            "and logs `“ledger is stale”` when stamps differ.",
+            'and logs `"ledger is stale"` when stamps differ.',
+            id="typographic_double_quotes",
+        ),
+        pytest.param(
+            "The reader writes `‘ledger.db’` beside",
+            'The reader writes `"ledger.db"` beside',
+            id="typographic_single_quotes",
+        ),
+        pytest.param(
+            "and logs 'ledger is stale' when",
+            'and logs `"ledger is stale"` when',
+            id="run_of_another_kind",
+        ),
+        pytest.param(
+            "`''ledger.db''`", '`"ledger.db"`', id="whole_code_span_alone",
+        ),
+        pytest.param(
+            "and logs `„ledger is stale“` when stamps differ.",
+            'and logs `"ledger is stale"` when stamps differ.',
+            id="low_nine_double_quote",
+        ),
+        pytest.param(
+            "Run ```tool --sync``` before",
+            "Run `tool --sync` before",
+            id="tripled_backticks_in_the_reference",
+        ),
+    ],
+)
+def test_quote_class_repair_maps_to_one_verbatim_source_span(
+    requirement_ref: str, expected_span: str,
+):
+    spec = _make_spec(_QUOTE_INTENT)
+    repair = quote_class_requirement_repair(requirement_ref, root_spec=spec)
+
+    assert repair is not None
+    assert repair.source_id == "intent"
+    assert repair.span == expected_span
+    source = dict(_root_requirement_sources(spec))["intent"]
+    assert source[repair.start:repair.end] == expected_span
+    assert source.count(expected_span) == 1
+    assert markup_only_requirement_repair(
+        requirement_ref, root_spec=spec,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "requirement_ref",
+    [
+        pytest.param(_QUOTE_WRITES, id="already_exact"),
+        pytest.param(
+            "The reader writes `tmp_ledger.db` beside the input",
+            id="quotes_as_invented_prefix",
+        ),
+        pytest.param(
+            "and logs `ledger_is_stale` when stamps differ.",
+            id="quoted_words_as_one_identifier",
+        ),
+        pytest.param(
+            "The reader writes `''ledger.db", id="cuts_a_code_span_at_the_end",
+        ),
+        pytest.param(
+            "ledger.db''` beside the input", id="cuts_a_code_span_at_the_start",
+        ),
+        pytest.param(
+            "logs `''ledger is", id="ends_inside_a_code_span",
+        ),
+        pytest.param(
+            "Patterns like `a\\d+` are skipped.", id="backslash_already_exact",
+        ),
+        pytest.param(
+            "Patterns like 'a\\d+' are skipped.", id="backslash_in_reference",
+        ),
+        pytest.param(
+            "the reader writes `''ledger.db''` beside the input",
+            id="case_change",
+        ),
+        pytest.param(
+            "The reader writes `''ledger.db''` right beside the input",
+            id="added_word",
+        ),
+        pytest.param(
+            "The reader writes `''ledger.db''` beside the input!",
+            id="changed_punctuation",
+        ),
+        pytest.param(
+            "The reader writes ledger.db beside the input",
+            id="whole_runs_dropped",
+        ),
+        pytest.param(
+            "A 'plain' sentence without markup.", id="quotes_added_in_prose",
+        ),
+        pytest.param(
+            "and logs `´ledger is stale´` when", id="acute_accent",
+        ),
+        pytest.param("the 'id' field.", id="ambiguous_short_span"),
+        pytest.param("''", id="only_apostrophes"),
+        pytest.param("“”", id="only_typographic_quotes"),
+        pytest.param("` ' `", id="only_quotes_and_space"),
+        pytest.param("   ", id="blank"),
+    ],
+)
+def test_quote_class_repair_rejects_everything_but_quote_run_substitution(
+    requirement_ref: str,
+):
+    spec = _make_spec(_QUOTE_INTENT)
+    assert quote_class_requirement_repair(
+        requirement_ref, root_spec=spec,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("intent", "requirement_ref"),
+    [
+        ("It’s here.", "'"),
+        ("It’s here.", "``"),
+        ('Type " " to pause.', "' '"),
+    ],
+    ids=["one_apostrophe", "two_backticks", "quotes_and_space"],
+)
+def test_quote_class_repair_never_maps_a_reference_of_quotes_alone(
+    intent: str, requirement_ref: str,
+):
+    # The source has exactly one placement for the reference, so only the
+    # quotes-alone rule refuses it.
+    spec = _make_spec(intent)
+    assert quote_class_requirement_repair(
+        requirement_ref, root_spec=spec,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("intent", "requirement_ref"),
+    [
+        ("Run ``tool`` now.", "Run 'tool' now."),
+        ("Run ``tool`` now.", "Run `tool` now."),
+        ("See ```code``` here.", "See 'code' here."),
+        ("See ```code``` here.", "See `code` here."),
+        ("See `x` then ```\ncode\n``` here.", "See 'x' then ' code ' here."),
+        ('Call `f("a", "b")` once.', "f('a', 'b')"),
+        ("Keep \\`raw\\` text.", "Keep 'raw' text."),
+        ("Keep `raw text and `\"key\"` here.", "and 'key' here."),
+        ("A stray ` early. Use `x` now.", "Use 'x' now."),
+        ('Say "ok" now```\nrun\n``` later.', "Say “ok” now"),
+        ('Set "x" to``a`b`` here.', "Set “x” to"),
+        ('See ```\nUse "x" now\n``` here.', "Use “x” now"),
+    ],
+    ids=[
+        "double_backtick_span",
+        "double_backtick_span_as_single",
+        "fence",
+        "fence_as_single",
+        "multiline_fence_after_a_span",
+        "inside_one_code_span",
+        "escaped_backticks",
+        "unbalanced_backtick",
+        "stray_backtick_before",
+        "span_edge_beside_a_fence",
+        "span_edge_beside_a_multi_backtick_span",
+        "inside_a_fence",
+    ],
+)
+def test_quote_class_repair_fails_closed_on_unsupported_source_markup(
+    intent: str, requirement_ref: str,
+):
+    spec = _make_spec(intent)
+    assert quote_class_requirement_repair(
+        requirement_ref, root_spec=spec,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        "Use `x` now. Example: ```\ncode\n``` end.",
+        "Use `x` now. Then ``a`b`` later.",
+        "Use `x` now. A stray ` later.",
+        "Use `x` now. Then \\`raw\\` later.",
+    ],
+    ids=["fence_later", "double_backtick_later", "odd_backtick_later", "escaped_later"],
+)
+def test_quote_class_repair_ignores_unsupported_markup_after_the_span(
+    intent: str,
+):
+    repair = quote_class_requirement_repair(
+        "Use 'x' now.", root_spec=_make_spec(intent),
+    )
+    assert repair is not None
+    assert (repair.span, repair.start, repair.end) == ("Use `x` now.", 0, 12)
+
+
+def test_quote_class_repair_resumes_after_a_fence():
+    # Single-backtick pairing resumes after a fence, so a span after it is
+    # answered, and a code span after it may still not be cut.
+    spec = _make_spec('See ```\ncode\n``` then `"x"` here.')
+    repair = quote_class_requirement_repair(
+        "then `''x''` here.", root_spec=spec,
+    )
+    assert repair is not None
+    assert repair.span == 'then `"x"` here.'
+    assert quote_class_requirement_repair("then `''x", root_spec=spec) is None
+
+
+def test_quote_class_repair_counts_a_fail_closed_placement_toward_uniqueness():
+    spec = _make_spec('Use `x` now. Then ``Use "x" now`` later.')
+    assert quote_class_requirement_repair("Use 'x' now", root_spec=spec) is None
+
+
+def test_quote_class_repair_needs_one_match_across_all_root_sources():
+    spec = _spec_with_constraint("unrelated wording", _QUOTE_RUN)
+    ref = "Run ``tool --sync`` before ``tool --report`` on each host."
+    repair = quote_class_requirement_repair(ref, root_spec=spec)
+    assert repair is not None
+    assert repair.source_id == "constraints[0]"
+    assert repair.span == _QUOTE_RUN
+
+    both = dataclasses.replace(spec, intent=_QUOTE_RUN)
+    assert quote_class_requirement_repair(ref, root_spec=both) is None
+
+
+def test_quote_class_repair_work_is_linear_in_the_sources():
+    # Where the markup-only predicate reaches its step bound, the quote-class
+    # predicate still answers: one projection per source and at most two
+    # substring searches decide it.
+    quotes = '"' * 2000
+    source = f"a`{quotes}x{quotes}`b"
+    spec = _make_spec(source)
+    assert markup_only_requirement_repair(
+        f"a{quotes}x{quotes}b", root_spec=spec,
+    ) is None
+    repair = quote_class_requirement_repair("a`'x'`b", root_spec=spec)
+    assert repair is not None
+    assert (repair.span, repair.start, repair.end) == (source, 0, len(source))
+
+    filler = " ".join(f"Row `k{index}` holds `\"v{index}\"`." for index in range(20000))
+    long_spec = _make_spec(f"{filler} Last `\"tail\"` row.")
+    found = quote_class_requirement_repair(
+        "Last `''tail''` row.", root_spec=long_spec,
+    )
+    assert found is not None
+    assert found.span == 'Last `"tail"` row.'
+    assert quote_class_requirement_repair(
+        "Row ''k1'' holds", root_spec=long_spec,
+    ) is not None
+    assert quote_class_requirement_repair(
+        "holds ''", root_spec=long_spec,
+    ) is None
+
+
+def _quote_class_pattern(reference: str) -> re.Pattern[str]:
+    """A regular expression for the spans a reference's quote runs replace.
+
+    Written independently of the predicate: each maximal run of quote
+    characters in the reference stands for one maximal non-empty run in the
+    source, every other character for itself.
+    """
+    quote = "[" + re.escape(_QUOTE_CLASS) + "]"
+    parts = re.split(f"({quote}+)", reference)
+    return re.compile("".join(
+        f"(?<!{quote}){quote}+(?!{quote})" if index % 2 else re.escape(part)
+        for index, part in enumerate(parts)
+    ))
+
+
+@pytest.mark.parametrize(
+    ("alphabet", "longest_source", "longest_reference"),
+    [
+        ("a '\"", 4, 3),
+        ("ab\"“„", 4, 3),
+        ("a\"„‟‚", 4, 3),
+        ("a`'", 5, 4),
+        ("a`„", 5, 4),
+    ],
+    ids=[
+        "space_and_quotes",
+        "two_letters_typographic",
+        "low_nine_and_marks_outside_the_class",
+        "backticks",
+        "backticks_and_low_nine",
+    ],
+)
+def test_quote_class_repair_agrees_with_a_regular_expression_on_short_sources(
+    alphabet: str, longest_source: int, longest_reference: int,
+):
+    def texts(longest: int) -> list[str]:
+        return [
+            text
+            for length in range(1, longest + 1)
+            for text in map("".join, itertools.product(alphabet, repeat=length))
+            if text == " ".join(text.split())
+        ]
+
+    references = [
+        text for text in texts(longest_reference)
+        if any(char in _QUOTE_CLASS for char in text)
+        and any(char not in _QUOTE_CLASS for char in text.replace(" ", ""))
+    ]
+    patterns = {reference: _quote_class_pattern(reference) for reference in references}
+    for source in texts(longest_source):
+        spec = _make_spec(source)
+        for reference in references:
+            if reference in source:
+                continue
+            repair = quote_class_requirement_repair(reference, root_spec=spec)
+            found = {
+                (start, match.end())
+                for start in range(len(source))
+                if (match := patterns[reference].match(source, start))
+            }
+            if len(found) != 1:
+                assert repair is None, (source, reference, sorted(found))
+                continue
+            start, end = next(iter(found))
+            low, high = start, end
+            while low and source[low - 1] in _QUOTE_CLASS:
+                low -= 1
+            while high < len(source) and source[high] in _QUOTE_CLASS:
+                high += 1
+            # Independent of the parser: a placement that, widened over
+            # adjacent quote characters, holds or touches a run of two or
+            # more backticks (a fence or a multi-backtick span) is refused.
+            if re.search("``", source[low:high]):
+                assert repair is None, (source, reference)
+                continue
+            # Otherwise the refusal oracle reuses the parser on purpose; the
+            # named fail-closed cases pin the parser's limit independently.
+            spans, _, opaque, limit = _code_span_markup(source)
+            refused = high > limit or any(
+                low < opaque_end and opaque_start < high
+                for opaque_start, opaque_end in opaque
+            ) or any(
+                opening < end and start < span_end
+                and not (start <= opening and span_end <= end)
+                for opening, span_end in spans
+            )
+            expected = None if refused else ("intent", source[start:end], start, end)
+            assert repair == expected, (source, reference)
+
+
+def test_quote_class_repair_leaves_the_gate_finding_unchanged():
+    spec = _make_spec(_QUOTE_INTENT)
+    requirement_ref = "The reader writes `''ledger.db''` beside the input"
+    assert quote_class_requirement_repair(
+        requirement_ref, root_spec=spec,
+    ) is not None
+    payload = copy.deepcopy(_DAG_OK)
+    payload["tiers"][0]["slices"][0]["directive"]["requirement_refs"] = [
+        requirement_ref,
+    ]
+    dag = _parse_tier_dag(payload)
+    assert dag is not None
+
+    findings = _requirement_ref_source_findings(dag, root_spec=spec, round_index=0)
+
+    assert len(findings) == 1
+    assert findings[0].id == "non_root_requirement_ref_round_0_0_0_0"
+    assert findings[0].evidence[0].excerpt == (
+        f"{requirement_ref!r} is not a whitespace-normalized verbatim excerpt "
+        "of any root source; checked intent"
+    )
+    assert "canonical_replacement" not in (findings[0].suggested_action or "")
+
+
+def test_quote_class_repair_is_exported_as_public_api():
+    import assay.primitives as primitives
+
+    plan_module = sys.modules["assay.primitives.plan"]
+    assert "quote_class_requirement_repair" in primitives.__all__
+    assert "quote_class_requirement_repair" in plan_module.__all__
+    assert primitives.quote_class_requirement_repair is (
+        quote_class_requirement_repair
+    )
+
+
+# The double low-9 quotation mark (U+201E) is in the class; the double
+# reversed-9 mark (U+201F) and the single low-9 and reversed-9 marks (U+201A,
+# U+201B) are not.
+_LOW_NINE_INTENT = 'Name the file "out.txt" first. Use the a-b form.'
+
+
+@pytest.mark.parametrize(
+    "requirement_ref",
+    [
+        "Name the file „out.txt“ first.",
+        'Name the file „out.txt" first.',
+        "the file „out.txt„ first",
+    ],
+    ids=["typographic_closer", "straight_closer", "low_nine_closer"],
+)
+def test_quote_class_repair_maps_a_low_nine_double_quote_onto_a_quote_run(
+    requirement_ref: str,
+):
+    spec = _make_spec(_LOW_NINE_INTENT)
+    repair = quote_class_requirement_repair(requirement_ref, root_spec=spec)
+
+    assert repair is not None
+    expected = requirement_ref.replace("„", '"').replace("“", '"')
+    assert (repair.source_id, repair.span) == ("intent", expected)
+    source = dict(_root_requirement_sources(spec))["intent"]
+    assert source[repair.start:repair.end] == expected
+
+
+@pytest.mark.parametrize(
+    ("intent", "requirement_ref"),
+    [
+        (_LOW_NINE_INTENT, "Use the a„b form."),
+        (_LOW_NINE_INTENT, "Name the file „out„txt“ first."),
+        ("It’s here.", "„"),
+        ('Type " " to pause.', "„ “"),
+        ('Run `say "hi"` now.', "Run `say „hi"),
+        ("Type ```yes``` to go on.", "Type „yes„ to go on."),
+        ('Say "ok" now```\nrun\n``` later.', "Say „ok“ now"),
+        ("Use ``a`b`` here.", "Use „a`b„ here."),
+        ('Set "x" to``a`b`` here.', "Set „x“ to"),
+        ('Use "a\\b" here.', "Use „a\\b“ here."),
+        (_LOW_NINE_INTENT, "Name the file „out.txt first."),
+        (_LOW_NINE_INTENT, "Name the file out.txt first."),
+    ],
+    ids=[
+        "in_place_of_a_hyphen",
+        "in_place_of_a_dot",
+        "quote_alone",
+        "quotes_and_space_alone",
+        "cuts_a_code_span",
+        "beside_a_fence",
+        "span_edge_beside_a_fence",
+        "beside_a_multi_backtick_span",
+        "span_edge_beside_a_multi_backtick_span",
+        "backslash",
+        "one_quote_run_dropped",
+        "every_quote_run_dropped",
+    ],
+)
+def test_quote_class_repair_refuses_a_low_nine_double_quote_outside_substitution(
+    intent: str, requirement_ref: str,
+):
+    spec = _make_spec(intent)
+    assert quote_class_requirement_repair(
+        requirement_ref, root_spec=spec,
+    ) is None
+
+
+def test_quote_class_repair_refuses_a_low_nine_reference_with_two_matches():
+    ref = "Keep „a“ here."
+    one = _spec_with_constraint("unrelated wording", 'Keep "a" here.')
+    assert quote_class_requirement_repair(ref, root_spec=one) is not None
+    other = dataclasses.replace(one, intent="Keep ‘a’ here.")
+    assert quote_class_requirement_repair(ref, root_spec=other) is None
+
+
+@pytest.mark.parametrize(
+    "mark", ["‟", "‚", "‛", "´"],
+    ids=["double_reversed_nine", "single_low_nine", "single_reversed_nine", "acute"],
+)
+def test_quote_class_repair_leaves_other_marks_out_of_the_class(mark: str):
+    assert mark not in _QUOTE_CLASS_CHARS
+    spec = _make_spec(_LOW_NINE_INTENT)
+    assert quote_class_requirement_repair(
+        f"Name the file {mark}out.txt{mark} first.", root_spec=spec,
+    ) is None
+    assert quote_class_requirement_repair(
+        f"Name the file „out.txt{mark} first.", root_spec=spec,
+    ) is None
+
+
+def test_quote_class_repair_class_is_eight_named_characters():
+    assert _QUOTE_CLASS_CHARS == frozenset(_QUOTE_CLASS)
+    assert sorted(f"U+{ord(char):04X}" for char in _QUOTE_CLASS_CHARS) == [
+        "U+0022", "U+0027", "U+0060",
+        "U+2018", "U+2019", "U+201C", "U+201D", "U+201E",
+    ]
 
 
 def test_plan_candidate_transform_identity_preserves_candidate(tmp_path: Path):
