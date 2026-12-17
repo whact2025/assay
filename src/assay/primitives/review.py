@@ -426,9 +426,12 @@ class ReviewResponseRepairPolicy:
     Passing no policy to :func:`review` selects strict fail-closed parsing.
     Every enabled operation is source-bound and deterministic; this
     API intentionally provides no arbitrary repair callback. Decision repair
-    is fail-conservative by default. The separately gated
-    ``recover_fully_satisfied_revise_to_pass`` mode is intentionally narrower:
-    it can repair only the redundant ``revise`` scalar when complete coverage,
+    preserves an allowed ``inconclusive`` decision for mixed violated and
+    inconclusive criteria when no active finding meets the severity floor.
+    Malformed severity or disposition fields cannot establish that condition
+    or justify a promotion to pass. The parser still validates every finding.
+    The separately gated ``recover_fully_satisfied_revise_to_pass`` mode
+    can repair only the redundant ``revise`` scalar when complete coverage,
     terminal/non-blocking findings, and the complete criterion-result table
     independently prove ``pass``. Unknown-anchor recovery is effective only
     when ``materialize_source_anchors`` is also enabled, and it never relaxes
@@ -2584,6 +2587,35 @@ def _resolve_json_container(
     return bound_candidates[0] if len(bound_candidates) == 1 else None
 
 
+def _active_at_floor(severity: str, disposition: str, floor_rank: int) -> bool:
+    return (
+        disposition in {"confirmed", "suspected", "unfixable"}
+        and _SEVERITY_ORDER.get(severity, _SEVERITY_ORDER["Critical"]) >= floor_rank
+    )
+
+
+def _raw_findings_clear_floor(findings: object, severity_floor: str) -> bool:
+    """Check only the fields needed for repair. Full parsing still follows."""
+
+    if not isinstance(findings, list):
+        return False
+    floor_rank = _SEVERITY_ORDER[severity_floor]
+    for finding in findings:
+        if not isinstance(finding, dict):
+            return False
+        severity = finding.get("severity")
+        disposition = finding.get("disposition")
+        if (
+            not isinstance(severity, str)
+            or severity not in _SEVERITY_ORDER
+            or not isinstance(disposition, str)
+            or disposition not in FINDING_DISPOSITIONS
+            or _active_at_floor(severity, disposition, floor_rank)
+        ):
+            return False
+    return True
+
+
 def _derive_review_decision(
     payload: Mapping[str, Any],
     rubric: Rubric,
@@ -2623,6 +2655,17 @@ def _derive_review_decision(
 
     outcome_values = set(outcomes.values())
     if "violated" in outcome_values:
+        # A mixed result can support uncertainty even when no finding
+        # reaches the severity required for a revision.
+        if (
+            current == "inconclusive"
+            and current in rubric.allowed_decisions
+            and "inconclusive" in outcome_values
+            and _raw_findings_clear_floor(
+                payload.get("findings"), rubric.severity_floor
+            )
+        ):
+            return None
         if current == "reject":
             derived: ReviewDecision = "reject"
             basis = "violated_criterion_preserved_reject"
@@ -2662,21 +2705,7 @@ def _fully_satisfied_revise_pass_candidate(
         or coverage.get("omissions") != []
     ):
         return False
-    findings = payload.get("findings")
-    if not isinstance(findings, list):
-        return False
-    floor = _SEVERITY_ORDER[rubric.severity_floor]
-    active = {"confirmed", "suspected", "unfixable"}
-    for finding in findings:
-        if not isinstance(finding, dict):
-            return False
-        severity = finding.get("severity")
-        disposition = finding.get("disposition")
-        if severity not in _SEVERITY_ORDER or not isinstance(disposition, str):
-            return False
-        if disposition in active and _SEVERITY_ORDER[severity] >= floor:
-            return False
-    return True
+    return _raw_findings_clear_floor(payload.get("findings"), rubric.severity_floor)
 
 
 def _drop_unresolved_source_anchor_evidence(
@@ -3509,11 +3538,8 @@ def _passes(findings: list[Finding], severity_floor: str) -> bool:
     """True iff no active finding meets the rubric severity floor."""
 
     floor_rank = _SEVERITY_ORDER[severity_floor]
-    active = {"confirmed", "suspected", "unfixable"}
     return not any(
-        f.disposition in active
-        and _SEVERITY_ORDER.get(f.severity, _SEVERITY_ORDER["Critical"])
-        >= floor_rank
+        _active_at_floor(f.severity, f.disposition, floor_rank)
         for f in findings
     )
 
