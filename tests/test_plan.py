@@ -14,8 +14,10 @@ import copy
 import hashlib
 import itertools
 import json
+import math
 import re
 import sys
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -5064,6 +5066,89 @@ def test_plan_fresh_judge_reassessment_is_one_shot(tmp_path: Path):
     )
     assert "judge-fresh-blocker" in planner_backend.invocations[4].user
     assert len(outcome.spec.verdict_refs) == 10
+
+
+@pytest.mark.parametrize(
+    ("debits", "accepted"),
+    [
+        *((order, True) for order in itertools.permutations((2.2416, 2.13348, 0.62492))),
+        # One cached token either side of the limit.
+        ((2.2416, 2.13348, 0.6249196), True),
+        ((2.2416, 2.13348, 0.6249204), False),
+    ],
+)
+def test_plan_budget_tracks_each_debit_independently_of_order(
+    tmp_path: Path, debits: tuple[float, ...], accepted: bool,
+):
+    outcome, planner, critic, judge = _plan_with_scripts(
+        _make_spec(), Corpus(tmp_path),
+        planner=[{"final": json.dumps(_DAG_OK), "cost": debits[0]}],
+        critic=[{"final": _VERDICT_PASS, "cost": debits[1]}],
+        judge=[{"final": _VERDICT_PASS, "cost": debits[2]}],
+        policy=PlanPolicy(max_critique_rounds=0, judge_required=True),
+        budget_usd=5.0,
+    )
+    remaining = Decimal(5)
+    for backend, debit in zip((planner, critic, judge), debits, strict=True):
+        (call,) = backend.invocations
+        assert call.budget_usd == float(remaining)
+        remaining -= Decimal(str(debit))
+    assert outcome.status == ("accepted" if accepted else "budget_exhausted")
+    assert outcome.decision == ("accepted" if accepted else "inconclusive")
+    assert (outcome.spec.tier_dag is not None) == accepted
+    assert outcome.cost_usd == math.fsum(debits)
+
+
+def test_plan_exact_exhaustion_before_judge_prevents_dispatch(tmp_path: Path):
+    outcome, _, critic, judge = _plan_with_scripts(
+        _make_spec(), Corpus(tmp_path),
+        planner=[{"final": json.dumps(_DAG_OK), "cost": 2.2416}],
+        critic=[{"final": _VERDICT_PASS, "cost": 2.7584}],
+        judge=[],
+        policy=PlanPolicy(max_critique_rounds=0, judge_required=True),
+        budget_usd=5.0,
+    )
+    assert critic.invocations[0].budget_usd == 2.7584
+    assert judge.invocations == []
+    assert outcome.status == "budget_exhausted"
+    assert outcome.spec.tier_dag is None
+
+
+def test_plan_tiny_debit_cannot_authorize_the_full_limit_again(tmp_path: Path):
+    outcome, _, critic, _ = _plan_with_scripts(
+        _make_spec(), Corpus(tmp_path),
+        planner=[{"final": json.dumps(_DAG_OK), "cost": 1e-16}],
+        critic=[{"final": _VERDICT_PASS, "cost": 5.0}],
+        policy=PlanPolicy(max_critique_rounds=0, judge_required=False),
+        budget_usd=5.0,
+    )
+    assert critic.invocations[0].budget_usd == math.nextafter(5.0, 0.0)
+    # The reported total rounds to the limit but the final debit exceeded it.
+    assert outcome.cost_usd == 5.0
+    assert outcome.status == "budget_exhausted"
+    assert outcome.spec.tier_dag is None
+
+
+@pytest.mark.parametrize("cost", [-1, True, "0.1", float("inf"), float("nan")])
+def test_capped_plan_rejects_malformed_planner_cost_before_review(
+    tmp_path: Path, cost: object,
+):
+    planner = ScriptedBackend([{
+        "final": json.dumps(_DAG_OK),
+        "usage": Usage(1, 2, cost),
+        "completeness": ExecutionCompleteness(cost_complete=False),
+    }])
+    critic = ScriptedBackend([])
+    judge = ScriptedBackend([])
+    with pytest.raises(ValueError, match="budget debit"):
+        plan(
+            _make_spec(), planner_backend=planner, critic_backend=critic,
+            judge_backend=judge, corpus=Corpus(tmp_path),
+            critic_rubric=_rubric("critic"), judge_rubric=_rubric("judge"),
+            budget_usd=5.0,
+        )
+    assert len(planner.invocations) == 1
+    assert critic.invocations == judge.invocations == []
 
 
 def test_plan_does_not_start_critic_after_planner_consumes_budget(tmp_path: Path):

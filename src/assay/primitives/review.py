@@ -48,6 +48,7 @@ from ..types.invocation import (
     UsagePricingEvidence,
 )
 from ..types.rubric import Rubric
+from ._budget import AdmissionBudget, validate_debit
 
 if TYPE_CHECKING:
     from ..backend.protocol import Backend
@@ -3889,6 +3890,7 @@ def _review_chunked(
 ) -> Verdict:
     """Review all retained source text through a strict map/reduce protocol."""
 
+    budget = AdmissionBudget(budget_usd)
     chunks: tuple[_SourceChunk, ...] = ()
     mapped: list[_MappedChunk] = []
     map_attempt_ledger: list[dict[str, Any]] = []
@@ -3920,8 +3922,16 @@ def _review_chunked(
         name_hint=f"{rubric.name}.json",
     )
 
-    def record_execution_completeness(result: Any) -> None:
+    def call_debit(result: Any) -> float:
+        if cost_bounds_cover(result, policy=diagnostic_cost_policy):
+            return result.usage.budget_cost_usd
+        return result.usage.cost_usd
+
+    def record_call(result: Any) -> None:
         nonlocal aggregate_execution_completeness
+        if budget_usd is not None:
+            validate_debit(result.usage.cost_usd)
+            budget.debit(call_debit(result))
         pricing_evidence_by_call.append(result.pricing_evidence)
         results_by_call.append(result)
         current = result.completeness
@@ -4122,17 +4132,8 @@ def _review_chunked(
         )
 
     def budget_debit() -> float:
-        return math.fsum(
-            result.usage.budget_cost_usd
-            if cost_bounds_cover(result, policy=diagnostic_cost_policy)
-            else result.usage.cost_usd
-            for result in results_by_call
-        )
-
-    def remaining_budget() -> float | None:
-        if budget_usd is None:
-            return None
-        return max(0.0, budget_usd - budget_debit())
+        # Keep the existing diagnostic total independent of admission.
+        return math.fsum(call_debit(result) for result in results_by_call)
 
     system_message = rubric.system_prompt + _CHUNK_SYSTEM_SUFFIX + (
         _MAP_CONTEXT_SYSTEM_SUFFIX if map_context_sources else ""
@@ -4175,7 +4176,7 @@ def _review_chunked(
         retained_findings: dict[str, Finding] = {}
         supporting_response_sha256s: list[str] = []
         while True:
-            remaining = remaining_budget()
+            remaining = budget.remaining()
             if remaining is not None and remaining <= 0.0:
                 return fail(
                     finding_id="chunk_review_budget_exhausted",
@@ -4258,7 +4259,7 @@ def _review_chunked(
                     f"{chunk.index}-{response_attempt}.json"
                 ),
             )
-            record_execution_completeness(result)
+            record_call(result)
             pricing_segment_end = pricing_segment_start + (
                 len(result.pricing_evidence.segments)
                 if result.pricing_evidence is not None
@@ -4314,7 +4315,7 @@ def _review_chunked(
             total_output_tokens += result.usage.output_tokens
             total_cache_creation_tokens += result.usage.cache_creation_tokens
             total_cache_read_tokens += result.usage.cache_read_tokens
-            if budget_usd is not None and budget_debit() > budget_usd:
+            if budget.exceeded:
                 attempt_ledger_entry["status"] = "budget_overrun"
                 return fail(
                     finding_id="chunk_review_budget_overrun",
@@ -4605,7 +4606,7 @@ def _review_chunked(
             )
         next_reports: list[_ReductionReport] = []
         for batch in batches:
-            remaining = remaining_budget()
+            remaining = budget.remaining()
             if remaining is not None and remaining <= 0.0:
                 return fail(
                     finding_id="chunk_review_budget_exhausted",
@@ -4657,14 +4658,14 @@ def _review_chunked(
                     response_schema=_intermediate_response_schema(),
                 )
             )
-            record_execution_completeness(result)
+            record_call(result)
             transcript.extend(result.transcript)
             total_cost += result.usage.cost_usd
             total_input_tokens += result.usage.input_tokens
             total_output_tokens += result.usage.output_tokens
             total_cache_creation_tokens += result.usage.cache_creation_tokens
             total_cache_read_tokens += result.usage.cache_read_tokens
-            if budget_usd is not None and budget_debit() > budget_usd:
+            if budget.exceeded:
                 ledger_entry["status"] = "budget_overrun"
                 return fail(
                     finding_id="review_reducer_budget_overrun",
@@ -4753,7 +4754,7 @@ def _review_chunked(
                 reducer_status="failed",
             )
 
-    remaining = remaining_budget()
+    remaining = budget.remaining()
     if remaining is not None and remaining <= 0.0:
         return fail(
             finding_id="chunk_review_budget_exhausted",
@@ -4796,14 +4797,14 @@ def _review_chunked(
             response_schema=_review_response_schema(rubric),
         )
     )
-    record_execution_completeness(result)
+    record_call(result)
     transcript.extend(result.transcript)
     total_cost += result.usage.cost_usd
     total_input_tokens += result.usage.input_tokens
     total_output_tokens += result.usage.output_tokens
     total_cache_creation_tokens += result.usage.cache_creation_tokens
     total_cache_read_tokens += result.usage.cache_read_tokens
-    if budget_usd is not None and budget_debit() > budget_usd:
+    if budget.exceeded:
         terminal_ledger["status"] = "budget_overrun"
         return fail(
             finding_id="review_reducer_budget_overrun",
@@ -5421,6 +5422,11 @@ def review(
     ``chunk_chars`` bounds each map input once the chunk protocol is selected;
     its effective value is retained in the review source manifest.
 
+    With a budget, an invalid reported cost or admitted debit raises
+    ``InvalidBudgetDebit`` (a ``ValueError``) even on a backend error. No
+    aggregate verdict can safely represent that call. Reconcile its original
+    evidence before retrying.
+
     ``single_prompt_required_source_ids`` may relax only the source inventory
     parsed from a single-prompt response.  The complete ``required_source_ids``
     inventory remains authoritative if either chunk protocol is selected.
@@ -5942,6 +5948,8 @@ def review(
         kind="transcripts",
         name_hint=f"review_{rubric.name}.json",
     )
+    if budget_usd is not None:
+        validate_debit(result.usage.cost_usd)
     trusted_sources: dict[str, str] = {
         source.source_id: source.text
         for source in sources

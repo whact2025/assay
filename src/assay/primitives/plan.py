@@ -74,6 +74,7 @@ from ..types.outcomes import PlanOutcome
 from ..types.policy import PlanPolicy
 from ..types.rubric import Rubric
 from ..types.tools import Tool, ToolSet
+from ._budget import AdmissionBudget, validate_debit
 from .prompt_abi import (
     PromptABIProfile,
     PromptOutputContract,
@@ -3131,6 +3132,10 @@ def plan(
     is debited at that value and does not stop planning for accounting; any
     other bounded call stops it as before. ``None`` (the default) and a set
     ``diagnostic_cost_policy`` leave this function's behaviour unchanged.
+
+    With a budget, an invalid reported cost or admitted debit raises
+    ``InvalidBudgetDebit`` (a ``ValueError``) and terminates planning. The call
+    may have incurred a charge. Reconcile the original evidence before retrying.
     """
     if cost_bound_admission is not None and not callable(cost_bound_admission):
         raise TypeError("cost_bound_admission must be callable or None")
@@ -3208,13 +3213,13 @@ def plan(
     base_spec = spec
     new_spec = spec
     spent_usd = 0.0
-    budget_spent_usd = 0.0
     diagnostic_accounting_failed = False
     if diagnostic_cost_policy is not None and (
         not isinstance(diagnostic_cost_policy, str) or not diagnostic_cost_policy
         or type(budget_usd) not in (int, float) or not math.isfinite(budget_usd) or budget_usd <= 0
     ):
         raise ValueError("diagnostic cost policy requires a non-empty policy and positive finite budget")
+    budget = AdmissionBudget(budget_usd)
     diagnostic_review_kwargs = (
         {"diagnostic_cost_policy": diagnostic_cost_policy}
         if diagnostic_cost_policy is not None else {}
@@ -3244,7 +3249,9 @@ def plan(
     ) -> None:
         """Append one logical call without losing its physical segment order."""
 
-        nonlocal spent_usd, budget_spent_usd, diagnostic_accounting_failed
+        nonlocal spent_usd, diagnostic_accounting_failed
+        if budget_usd is not None:
+            validate_debit(usage.cost_usd)
         usage_by_call.append(usage)
         completeness_by_call.append(completeness)
         pricing_evidence_by_call.append(pricing_evidence)
@@ -3262,7 +3269,7 @@ def plan(
                 and math.isfinite(debit)
                 and debit >= usage.cost_usd
             ):
-                budget_spent_usd += float(debit)
+                budget.debit(debit)
                 return
         covered = cost_bounds_cover(
             SimpleNamespace(usage=usage, completeness=completeness),
@@ -3271,7 +3278,7 @@ def plan(
         if diagnostic_cost_policy is not None or usage.cost_bounds is not None:
             exact = usage.cost_bounds is None and bool(getattr(completeness, "complete", False))
             diagnostic_accounting_failed |= not (covered or exact)
-        budget_spent_usd += usage.budget_cost_usd if covered else usage.cost_usd
+        budget.debit(usage.budget_cost_usd if covered else usage.cost_usd)
 
     def verdict_usage(verdict: Verdict) -> Usage:
         # New Verdicts carry exact cache aggregates. A legacy Verdict can
@@ -3570,7 +3577,7 @@ def plan(
         if not is_conditional_attempt:
             ordinary_attempts_used += 1
         attempts_used = r + 1
-        remaining = None if budget_usd is None else max(0.0, budget_usd - budget_spent_usd)
+        remaining = budget.remaining()
         if remaining == 0.0:
             return finish(
                 _stamp_inflation_if_any(new_spec, inflation, corpus),
@@ -4206,7 +4213,7 @@ def plan(
                 ensure_ascii=False,
             ),
         }
-        remaining = None if budget_usd is None else max(0.0, budget_usd - budget_spent_usd)
+        remaining = budget.remaining()
         if remaining == 0.0:
             return finish(
                 _stamp_inflation_if_any(new_spec, inflation, corpus),
@@ -4292,7 +4299,7 @@ def plan(
                 "findings": [_finding_handoff(finding) for finding in last_critic],
             }
         )
-        if budget_usd is not None and budget_spent_usd > budget_usd:
+        if budget.exceeded:
             return finish(
                 _stamp_inflation_if_any(new_spec, inflation, corpus),
                 candidate_dag=dag,
@@ -4362,9 +4369,7 @@ def plan(
         # A required Judge always decides independently, including when the
         # Critic decided pass with no findings.
         if judge_required and judge_rubric is not None:
-            judge_remaining = (
-                None if budget_usd is None else max(0.0, budget_usd - budget_spent_usd)
-            )
+            judge_remaining = budget.remaining()
             if judge_remaining == 0.0:
                 return finish(
                     _stamp_inflation_if_any(new_spec, inflation, corpus),
@@ -4462,7 +4467,7 @@ def plan(
                     "findings": [_finding_handoff(finding) for finding in last_judge],
                 }
             )
-            if budget_usd is not None and budget_spent_usd > budget_usd:
+            if budget.exceeded:
                 return finish(
                     _stamp_inflation_if_any(new_spec, inflation, corpus),
                     candidate_dag=dag,
