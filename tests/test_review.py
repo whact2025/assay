@@ -176,9 +176,13 @@ class ChunkingBackend:
     name = "chunking-stub"
     model = "chunking-stub-model"
 
-    def __init__(self, *, reducer_findings: list[dict] | None = None):
+    def __init__(
+        self, *, reducer_findings: list[dict] | None = None,
+        reducer_response: dict | None = None,
+    ):
         self.invocations: list[Invocation] = []
         self.reducer_findings = reducer_findings or []
+        self.reducer_response = reducer_response
 
     def invoke(self, invocation: Invocation) -> InvocationResult:
         self.invocations.append(invocation)
@@ -202,14 +206,17 @@ class ChunkingBackend:
             payload.update({"summary": "No local issue observed.", "findings": []})
         else:
             assert request["schema_version"] == "assay.review.reduce.v1"
-            payload = _response(
-                coverage={
-                    "complete": True,
-                    "sources_reviewed": request["required_sources"],
-                    "omissions": [],
-                },
-                findings=self.reducer_findings,
-            )
+            if self.reducer_response is not None:
+                payload = self.reducer_response
+            else:
+                payload = _response(
+                    coverage={
+                        "complete": True,
+                        "sources_reviewed": request["required_sources"],
+                        "omissions": [],
+                    },
+                    findings=self.reducer_findings,
+                )
         final = json.dumps(payload)
         return InvocationResult(
             final_message=final,
@@ -2542,6 +2549,92 @@ def test_decision_derivation_repairs_conflict_then_runs_unchanged_validators(
     assert "review_raw_response" not in failed.artifacts
 
 
+def _mixed_review(**finding_fields) -> dict:
+    return _response(
+        decision="inconclusive",
+        reasoning="One criterion is violated and another cannot be resolved.",
+        findings=[_finding(criterion_id="criterion.one", **finding_fields)],
+        criterion_results=[
+            _criterion_result(outcome="violated"),
+            _criterion_result(
+                criterion_id="criterion.two", outcome="inconclusive", headline=False,
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize("chunked", (False, True), ids=("direct", "reducer"))
+@pytest.mark.parametrize(
+    ("severity", "disposition", "floor", "expected"),
+    (
+        ("Medium", "confirmed", "High", "inconclusive"),
+        ("High", "addressed", "High", "inconclusive"),
+        ("High", "confirmed", "High", "revise"),
+        ("Medium", "suspected", "Medium", "revise"),
+    ),
+)
+def test_mixed_review_requires_an_active_blocker_to_derive_revise(
+    tmp_path: Path, chunked: bool, severity: str, disposition: str,
+    floor: str, expected: str,
+):
+    payload = _mixed_review(severity=severity, disposition=disposition)
+    artifact = b"artifact with needle in it"
+    if chunked:
+        artifact += b"A" * _MAX_ARTIFACT_CHARS
+    verdict = review(
+        artifact,
+        _make_rubric(
+            required_criteria=("criterion.one", "criterion.two"), severity_floor=floor,
+        ),
+        backend=(
+            ChunkingBackend(reducer_response=payload)
+            if chunked else StubBackend(json.dumps(payload))
+        ),
+        corpus=Corpus(tmp_path),
+        response_repair_policy=ReviewResponseRepairPolicy(
+            derive_decision_from_criterion_results=True,
+        ),
+    )
+    assert verdict.decision == expected
+    assert verdict.coverage.complete
+    assert verdict.reasoning == payload["reasoning"]
+    assert [(f.id, f.severity, f.disposition) for f in verdict.findings] == [
+        ("f1", severity, disposition),
+    ]
+    assert [(c.criterion_id, c.outcome) for c in verdict.criterion_results] == [
+        ("criterion.one", "violated"), ("criterion.two", "inconclusive"),
+    ]
+    assert ("review_response_repair" in verdict.artifacts) == (expected == "revise")
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ("missing_criterion", "severity", "disposition", "revise", "pass", "disallowed"),
+)
+def test_mixed_review_still_rejects_invalid_responses(tmp_path: Path, invalid: str):
+    payload = _mixed_review(severity="Medium")
+    rubric = {
+        "required_criteria": ("criterion.one", "criterion.two"),
+        "severity_floor": "High",
+    }
+    if invalid == "missing_criterion":
+        payload["criterion_results"].pop()
+    elif invalid == "disallowed":
+        rubric["allowed_decisions"] = ("pass", "revise")
+    elif invalid in {"pass", "revise"}:
+        payload["decision"] = invalid
+    else:
+        payload["findings"][0][invalid] = []
+    verdict = _run(
+        tmp_path, payload, rubric=rubric,
+        response_repair_policy=ReviewResponseRepairPolicy(
+            derive_decision_from_criterion_results=True,
+        ),
+    )
+    assert verdict.decision == "inconclusive"
+    assert verdict.findings[0].id == "schema_failure"
+
+
 def test_noop_decision_derivation_produces_no_report(tmp_path: Path):
     payload = _response(
         decision="revise",
@@ -2599,6 +2692,32 @@ def test_bounded_fully_satisfied_revise_to_pass_is_separately_audited(
         "after": "pass",
         "basis": "criteria_satisfied",
     }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), (("disposition", "unknown"), ("severity", [])),
+)
+def test_bounded_revise_to_pass_refuses_malformed_findings(
+    tmp_path: Path, field: str, value: object,
+):
+    finding = _finding(criterion_id="criterion.one", disposition="addressed")
+    finding[field] = value
+    payload = _response(
+        decision="revise",
+        findings=[finding],
+        criterion_results=[_criterion_result(outcome="satisfied")],
+    )
+    verdict = _run(
+        tmp_path, payload, rubric={"required_criteria": ("criterion.one",)},
+        response_repair_policy=ReviewResponseRepairPolicy(
+            derive_decision_from_criterion_results=True,
+            recover_fully_satisfied_revise_to_pass=True,
+        ),
+    )
+    assert verdict.decision == "inconclusive"
+    assert verdict.findings[0].id == "schema_failure"
+    assert f"findings[0].{field}" in verdict.reasoning
+    assert "review_response_repair" not in verdict.artifacts
 
 
 @pytest.mark.parametrize(
