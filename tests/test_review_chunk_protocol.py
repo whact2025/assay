@@ -22,6 +22,8 @@ from assay import (
     Message,
     TransportError,
     Usage,
+    UsageCostBounds,
+    UsageCostBoundSegment,
     UsagePricingEvidence,
     UsagePricingSegment,
 )
@@ -2225,6 +2227,116 @@ def test_chunk_protocol_enforces_one_aggregate_budget(tmp_path: Path, budget: fl
     assert verdict.decision == "inconclusive"
     assert "budget" in verdict.findings[0].id
     assert verdict.cost_usd <= budget or "overrun" in verdict.findings[0].id
+
+
+@pytest.mark.parametrize("bounded_first_map", [False, True])
+@pytest.mark.parametrize(
+    ("debits", "failure"),
+    [
+        ((2.2416, 2.13348, 0.62492), None),
+        ((2.2416, 2.13348, 0.6249204), "review_reducer_budget_overrun"),
+        ((2.2416, 2.7584), "chunk_review_budget_exhausted"),
+        ((2.2416, 2.7584004), "chunk_review_budget_overrun"),
+    ],
+)
+def test_chunk_budget_preserves_map_debits_through_terminal_reduction(
+    tmp_path: Path, debits: tuple[float, ...], failure: str | None, bounded_first_map: bool,
+):
+    class PricedChunks(ChunkingBackend):
+        def invoke(self, invocation: Invocation) -> InvocationResult:
+            index = len(self.invocations)
+            debit = debits[index]
+            result = super().invoke(invocation)
+            if index == 0 and bounded_first_map:
+                bounds = UsageCostBounds(
+                    (UsageCostBoundSegment(1, 2, 0, None, 1.0, debit, "test-bound"),),
+                    coverage_complete=True,
+                )
+                return dataclasses.replace(
+                    result,
+                    usage=Usage(1, 2, 1.0, cost_bounds=bounds),
+                    completeness=ExecutionCompleteness(
+                        terminal_complete=True, trace_complete=True,
+                    ),
+                )
+            return dataclasses.replace(result, usage=Usage(1, 2, debit))
+
+    backend = PricedChunks()
+    verdict = review(
+        _oversized_artifact(), _make_rubric(),
+        backend=backend, corpus=Corpus(tmp_path), budget_usd=5.0,
+        diagnostic_cost_policy="test-bound" if bounded_first_map else None,
+    )
+    assert [call.budget_usd for call in backend.invocations] == [
+        5.0, 2.7584, 0.62492,
+    ][:len(debits)]
+    if bounded_first_map:
+        assert verdict.cost_bounds.coverage_complete
+        assert not verdict.execution_completeness.cost_complete
+        assert verdict.cost_usd == pytest.approx(1.0 + sum(debits[1:]))
+    if failure is None:
+        assert verdict.decision == "pass"
+    else:
+        assert verdict.decision == "inconclusive"
+        assert verdict.findings[0].id == failure
+
+
+class _InvalidChunkDebit(ChunkingBackend):
+    def __init__(self, bad_call: int, cost: object, *, transport_error: bool = False):
+        super().__init__()
+        self.bad_call = bad_call
+        self.cost = cost
+        self.transport_error = transport_error
+
+    def invoke(self, invocation: Invocation) -> InvocationResult:
+        result = super().invoke(invocation)
+        if len(self.invocations) < self.bad_call:
+            return dataclasses.replace(result, usage=Usage(1, 2, 2.0))
+        assert len(self.invocations) == self.bad_call
+        return dataclasses.replace(
+            result,
+            usage=Usage(1, 2, self.cost),
+            completeness=dataclasses.replace(result.completeness, cost_complete=False),
+            error=TransportError(message="interrupted") if self.transport_error else None,
+        )
+
+
+@pytest.mark.parametrize("bad_call", [2, 3], ids=["second_map", "reducer"])
+@pytest.mark.parametrize("cost", [-1.0, "0.1"])
+def test_capped_chunk_review_rejects_malformed_cost_before_aggregation(
+    tmp_path: Path, bad_call: int, cost: object,
+):
+    backend = _InvalidChunkDebit(bad_call, cost)
+    with pytest.raises(ValueError, match="budget debit"):
+        review(
+            _oversized_artifact(), _make_rubric(), backend=backend,
+            corpus=Corpus(tmp_path), budget_usd=5.0, chunk_response_retry_budget=1,
+        )
+    assert [call.budget_usd for call in backend.invocations] == [5.0, 3.0, 1.0][:bad_call]
+
+
+@pytest.mark.parametrize("transport_error", [False, True])
+def test_chunked_critic_cannot_net_a_negative_debit_against_a_prior_charge(
+    tmp_path: Path, transport_error: bool,
+):
+    from assay.primitives.plan import plan
+    from .test_plan import ScriptedBackend, _DAG_OK, _make_spec, _rubric
+
+    planner = ScriptedBackend([{"final": json.dumps(_DAG_OK), "cost": 1.0}])
+    critic = _InvalidChunkDebit(2, -1.0, transport_error=transport_error)
+    judge = ScriptedBackend([])
+    # A seemingly positive subtotal of 2 - 1 must never fund a Judge or retry.
+    with pytest.raises(ValueError, match="budget debit"):
+        plan(
+            _make_spec(), planner_backend=planner, critic_backend=critic,
+            judge_backend=judge, corpus=Corpus(tmp_path),
+            critic_rubric=_rubric("critic"), judge_rubric=_rubric("judge"),
+            candidate_context_provider=lambda _: {"context": _oversized_artifact().decode()},
+            budget_usd=5.0,
+        )
+    assert len(planner.invocations) == 1
+    assert [call.budget_usd for call in critic.invocations] == [4.0, 2.0]
+    assert judge.invocations == []
 
 
 def test_chunk_review_concatenates_pricing_segments_in_call_order(
